@@ -1,3 +1,5 @@
+list(APPEND CMAKE_MESSAGE_CONTEXT "pjlib-util")
+
 # ##############################################################################
 # Target
 
@@ -86,10 +88,15 @@ if(BUILD_TESTING)
     src/pjlib-util-test/json_test.c
     src/pjlib-util-test/http_client.c
     src/pjlib-util-test/websock_test.c
+    src/pjlib-util-test/cli_telnet_test.c
     src/pjlib-util-test/${PJ_TEST_MAIN}
   )
 
   target_link_libraries(pjlib-util-test PRIVATE pjlib pjlib-util)
 
-  add_test(NAME pjlib-util-test COMMAND pjlib-util-test)
+  # Run from pjlib-util/build, as make
+  add_test(NAME pjlib-util-test
+    COMMAND pjlib-util-test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build"
+  )
 endif()

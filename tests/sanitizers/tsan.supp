@@ -151,12 +151,19 @@ deadlock:acc_check_nat_addr
 #     re-registers; the test's unreg_in_window(), final_window_test() and
 #     abandon_window_test() send or poll under PJSUA_LOCK on purpose, while
 #     another thread waits for it in regc_cb().
+#     pjsua_acc_del2() unregisters the account it deletes (pjsua2-test).
 #   M1 -> M0: regc_cb() / regc_tsx_cb(), as above.
+#
+# Both orders can be on the same transaction (the request sent under
+# PJSUA_LOCK, then its response), but the sender takes that lock only
+# before and during the send, i.e. before another thread can hold it,
+# and not again afterwards, so the two cannot wait for each other.
 #
 # Suppressed on these callers only, so that other senders on the
 # registration path still surface.
 deadlock:pjsua_acc_update_contact_on_ip_change
 deadlock:pjsua_acc_modify
+deadlock:pjsua_acc_del2
 deadlock:unreg_in_window
 deadlock:final_window_test
 deadlock:abandon_window_test
@@ -202,4 +209,49 @@ deadlock:pres_evsub_on_srv_state
 # topology to make the worker drop both locks before the callback (and
 # reorder publish's locking) would require a separate, broader change.
 deadlock:event_mgr_distribute_events
+#=============================================================================
+
+#=============================================================================
+# Lock-order-inversion between PJSUA_LOCK and a new call's dialog
+# grp_lock when the media transport is created asynchronously (e.g. ICE).
+#
+#   M0 -> M1: pjsua_call_make_call2() holds PJSUA_LOCK and creates the
+#     dialog (pjsip_dlg_create_uac), taking its grp_lock.
+#   M1 -> M0: on_make_call_med_tp_complete() runs with the dialog
+#     grp_lock held (from acquire_call(), which takes both locks by
+#     trylock and then releases PJSUA_LOCK) and takes PJSUA_LOCK.
+#
+# make_call takes the dialog lock only while the dialog is not yet
+# reachable by another thread, so the two cannot wait for each other.
+#
+# Suppressed on on_make_call_med_tp_complete because that frame is
+# unique to this cycle.
+deadlock:on_make_call_med_tp_complete
+#=============================================================================
+
+#=============================================================================
+# Lock-order-inversion between PJSUA_LOCK and a new call's dialog
+# grp_lock when make call waits for STUN with its locks released (#5380).
+#
+#   M0 -> M1: pjsua_call_make_call2() holds PJSUA_LOCK and creates the
+#     dialog (pjsip_dlg_create_uac), taking its grp_lock.
+#   M1 -> M0: call_wait_end() takes the dialog grp_lock back first, then
+#     PJSUA_LOCK, as the sync ICE wait does: another thread may hold the
+#     dialog (acquire_call()) and wait for PJSUA_LOCK.
+#
+# As above, make call takes the dialog lock only while the dialog is not
+# yet reachable by another thread. The STUN waits of an existing call
+# release nothing but make call's locks; the sync ICE wait releases the
+# dialog and one PJSUA level as before, and elsewhere the PJSUA -> dialog
+# direction only exists as a trylock in acquire_call().
+deadlock:call_wait_end
+#=============================================================================
+
+#=============================================================================
+# The STUN wait test of #5380 re-INVITEs from the application's
+# on_transport_state callback on purpose (th_on_transport_state). Sending
+# then locks a transaction while the transport manager is locked, the
+# reverse of the usual order. The inversion is the application's, as on
+# master; the test checks that pjsua doesn't turn it into a hang.
+deadlock:th_on_transport_state
 #=============================================================================

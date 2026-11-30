@@ -25,6 +25,9 @@
  *        autoconf)
  */
 
+/* Built with CMake rather than autoconf, which also defines PJ_AUTOCONF */
+#define PJ_CMAKE 1
+
 /* Canonical OS name */
 #cmakedefine PJ_OS_NAME "@PJ_OS_NAME@"
 
@@ -175,6 +178,12 @@
 
 /* Is localtime_r() available? */
 #cmakedefine01 PJ_HAS_LOCALTIME_R
+
+/* Is getrandom() available? */
+#cmakedefine01 PJ_HAS_GETRANDOM
+
+/* Is arc4random_buf() available? */
+#cmakedefine01 PJ_HAS_ARC4RANDOM_BUF
 
 /* Unicode? */
 #cmakedefine01 PJ_NATIVE_STRING_IS_UNICODE

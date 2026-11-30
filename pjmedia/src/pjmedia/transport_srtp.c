@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -1232,13 +1232,15 @@ PJ_DEF(pj_status_t) pjmedia_transport_srtp_stop(pjmedia_transport *srtp)
 
     pj_lock_acquire(p_srtp->mutex);
 
+    /* DTLS may create the RTCP context before the session starts */
+    destroy_srtp_ctx(p_srtp, &p_srtp->srtp_rtcp);
+
     if (!p_srtp->session_inited) {
         pj_lock_release(p_srtp->mutex);
         return PJ_SUCCESS;
     }
 
     destroy_srtp_ctx(p_srtp, &p_srtp->srtp_ctx);
-    destroy_srtp_ctx(p_srtp, &p_srtp->srtp_rtcp);
 
     p_srtp->session_inited = PJ_FALSE;
 
@@ -1849,7 +1851,7 @@ static void srtp_rtp_cb(pjmedia_tp_cb_param *param)
         PJ_LOG(5,(srtp->pool->obj_name,
                   "Failed to unprotect SRTP, pkt size=%ld, SSRC=%u, "
                   "seq=%u, err=%s",
-                  size, rx_ssrc, ntohs(((pjmedia_rtp_hdr*)pkt)->seq),
+                  (long)size, rx_ssrc, ntohs(((pjmedia_rtp_hdr*)pkt)->seq),
                   get_libsrtp_errstr(err)));
     } else {
         cb = srtp->rtp_cb;
@@ -1964,7 +1966,7 @@ static void srtp_rtcp_cb( void *user_data, void *pkt, pj_ssize_t size)
     if (err != srtp_err_status_ok) {
         PJ_LOG(5,(srtp->pool->obj_name,
                   "Failed to unprotect SRTCP, pkt size=%ld, err=%s",
-                  size, get_libsrtp_errstr(err)));
+                  (long)size, get_libsrtp_errstr(err)));
     } else {
         cb = srtp->rtcp_cb;
         cb_data = srtp->user_data;

@@ -3165,7 +3165,16 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
     }
 
     if (i==ice->valid_list.count) {
-        pj_assert(ice->valid_list.count < PJ_ICE_MAX_CHECKS);
+        if (ice->valid_list.count >= PJ_ICE_MAX_CHECKS) {
+            LOG4((ice->obj_name, "Check %s: valid list is full",
+                  dump_check(ice->tmp.txt, sizeof(ice->tmp.txt),
+                             &ice->clist, check)));
+            check_set_state(ice, check, PJ_ICE_SESS_CHECK_STATE_FAILED,
+                            PJ_ETOOMANY);
+            on_check_complete(ice, check);
+            pj_grp_lock_release(ice->grp_lock);
+            return;
+        }
         new_check = &ice->valid_list.checks[ice->valid_list.count++];
         new_check->lcand = lcand;
         new_check->rcand = check->rcand;
@@ -3888,7 +3897,7 @@ PJ_DEF(pj_status_t) pj_ice_sess_on_rx_pkt(pj_ice_sess *ice,
 
                             pj_gettimeofday(&now);
                             PJ_TIME_VAL_SUB(now, ice->time_completed);
-                            duration = PJ_TIME_VAL_MSEC(now);
+                            duration = (pj_uint32_t)PJ_TIME_VAL_MSEC(now);
 
                             if (duration > PJ_ICE_SESS_SET_RADDR_DELAY) {
                                 char psrc_addr[PJ_INET6_ADDRSTRLEN] = {0};

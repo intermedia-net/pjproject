@@ -312,9 +312,10 @@ static void remove_fmtp(pjmedia_codec_fmtp *fmtp, pj_str_t *name)
         if (pj_stricmp(&fmtp->param[i].name, name) == 0) {
             fmtp->cnt--;
             for (j = i; j < fmtp->cnt; j++) {
-                fmtp->param[i].name = fmtp->param[i+1].name;
-                fmtp->param[i].val = fmtp->param[i+1].val;
+                fmtp->param[j].name = fmtp->param[j+1].name;
+                fmtp->param[j].val = fmtp->param[j+1].val;
             }
+            i--;
         }
     }
 }
@@ -989,6 +990,28 @@ static pj_status_t  codec_parse( pjmedia_codec *codec,
                                            (opus_int32)
                                            (opus_data->parse_buf_size -
                                             out_pos));
+        if (size < 0 && size != OPUS_BUFFER_TOO_SMALL && i == 0) {
+            /* A later frame's padding extensions or unparseable padding
+             * block the split; opus_decode() accepts both.
+             */
+            opus_int32 unpad_len;
+
+            unpad_len = opus_packet_unpad(tmp_buf, (opus_int32)pkt_size);
+            if (unpad_len > 0) {
+                PJ_LOG(5, (THIS_FILE, "Parse retry without padding "
+                           "(pkt_size=%lu)", (unsigned long)pkt_size));
+                opus_repacketizer_init(opus_data->dec_packer);
+                opus_repacketizer_cat(opus_data->dec_packer, tmp_buf,
+                                      unpad_len);
+                size = opus_repacketizer_out_range(opus_data->dec_packer,
+                                                   i, i+1,
+                                                   opus_data->parse_buf +
+                                                   out_pos,
+                                                   (opus_int32)
+                                                   (opus_data->parse_buf_size -
+                                                    out_pos));
+            }
+        }
         if (size < 0) {
             PJ_LOG(5, (THIS_FILE, "Parse failed! (pkt_size=%lu, err=%d)",
                        (unsigned long)pkt_size, size));
@@ -1318,7 +1341,7 @@ static pj_status_t  codec_recover( pjmedia_codec *codec,
     return PJ_SUCCESS;
 }
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && PJMEDIA_AUTO_LINK_OPUS_LIBS
 #   pragma comment(lib, PJMEDIA_CODEC_OPUS_LIB_NAME)
 #endif
 

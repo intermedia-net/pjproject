@@ -1900,7 +1900,12 @@ typedef struct pjsua_callback
      * Notify application when registration or unregistration has been
      * initiated. Note that this only notifies the initial registration
      * and unregistration. Once registration session is active, subsequent
-     * refresh will not cause this callback to be called.
+     * refresh will not cause this callback to be called. Each reported
+     * start is followed by \a on_reg_state() for that REGISTER or for a
+     * newer one, unless the account is deleted or its registration
+     * client is destroyed first. An un-REGISTER the account sends only
+     * to tear the registration down before destroying it is not
+     * reported.
      *
      * @param acc_id        The account ID.
      * @param renew         Non-zero for registration and zero for
@@ -1910,7 +1915,11 @@ typedef struct pjsua_callback
 
     /**
      * This is the alternative version of the \a on_reg_started() callback with
-     * \a pjsua_reg_info argument.
+     * \a pjsua_reg_info argument. Each reported start is followed by
+     * \a on_reg_state2() for that REGISTER or for a newer one, unless
+     * the account is deleted or its registration client is destroyed
+     * first; an un-REGISTER the account sends only to tear the
+     * registration down before destroying it is not reported.
      *
      * @param acc_id        The account ID.
      * @param info          The registration info.
@@ -3217,7 +3226,9 @@ PJ_DECL(pj_status_t) pjsua_start(void);
  * server, terminate presense subscription, and hangup active calls), however,
  * this function will do all of these if it finds there are active sessions
  * that need to be terminated. This function will approximately block for
- * one second to wait for replies from remote.
+ * one second to wait for replies from remote. If another thread is creating
+ * the media of a call and waiting for the STUN server, it also waits for that
+ * to end (the STUN query takes up to two seconds; at most 10 seconds).
  *
  * Application.may safely call this function more than once if it doesn't
  * keep track of it's state.
@@ -6767,6 +6778,17 @@ PJ_DECL(pj_status_t) pjsua_enum_calls(pjsua_call_id ids[],
 
 /**
  * Make outgoing call to the specified URI using the specified account.
+ * If the call is hung up, its account deleted or its IP address changed, or
+ * the library destroyed, while the media of the call waits for the STUN
+ * server, this returns PJ_ECANCELLED. Before that, on_call_state() may
+ * already have reported the call disconnected, for a call ID this function
+ * doesn't return.
+ *
+ * Until the call has its INVITE session, i.e. while its media is being
+ * created, waiting for the STUN server or for the ICE candidates,
+ * pjsua_enum_calls() and pjsua_call_hangup_all() skip the call, and the call
+ * functions that need the session, e.g. pjsua_call_send_request(),
+ * pjsua_call_xfer() or pjsua_call_send_im(), return PJ_EINVALIDOP for it.
  *
  * @param acc_id        The account to be used.
  * @param dst_uri       URI to be put in the To header (normally is the same
@@ -6983,13 +7005,16 @@ PJ_DECL(pj_status_t) pjsua_call_answer(pjsua_call_id call_id,
  * Depending on the status code specified as parameter, this function may
  * send provisional response, establish the call, or terminate the call.
  * Notes about call setting:
- *  - if call setting is changed in the subsequent call to this function,
- *    only the first call setting supplied will applied. So normally
- *    application will not supply call setting before getting confirmation
- *    from the user.
+ *  - only the first call setting supplied with a 1xx or 2xx response is
+ *    applied; a call setting supplied in a later call to this function is
+ *    ignored. So normally the application should not supply a call setting
+ *    before getting confirmation from the user, since a call setting sent
+ *    with a 180 cannot be changed when the call is then accepted with a 200.
  *  - if no call setting is supplied when SDP has to be sent, i.e: answer
  *    with status code 183 or 2xx, the default call setting will be used,
- *    check #pjsua_call_setting for its default values.
+ *    check #pjsua_call_setting for its default values. If the incoming
+ *    INVITE has no SDP offer, the default call setting then becomes the
+ *    applied one, and a call setting supplied later is ignored.
  *
  * @param call_id       Incoming call identification.
  * @param opt           Optional call setting.
@@ -7101,6 +7126,14 @@ PJ_DECL(pj_status_t) pjsua_call_send_ack(pjsua_call_id call_id,
  * and would like to check if there are any free slots remaining, it can
  * query the number of free slots using the APIs:
  * pjsua_call_get_max_count()-pjsua_call_get_count()
+ *
+ * If the call can't be locked in time because the media of the call, or of
+ * another call during an IP change, is being created and waits for the
+ * STUN server, this function returns PJ_SUCCESS and the call is hung up as
+ * above once it can be, from another thread. A wait of the call itself
+ * ends for the hangup, apart from a running STUN query (up to two
+ * seconds) and the wait of an incoming call not answered yet; another
+ * call's wait goes on, up to the STUN timeout.
  *
  * Note that on_call_tsx_state() will not be called when using this API.
  *

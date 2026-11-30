@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2022 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2022-2026 Teluu Inc. (http://www.teluu.com)
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -31,6 +31,15 @@
 #include <upnp/upnptools.h>
 
 #define THIS_FILE       "upnp.c"
+
+/* libupnp 1.14.26-1.14.29 and 1.18+ dropped the const from Upnp_FunPtr's
+ * event argument.
+ */
+#if UPNP_VERSION >= 11800 || (UPNP_VERSION >= 11426 && UPNP_VERSION < 11430)
+#   define UPNP_CB_EVENT    void
+#else
+#   define UPNP_CB_EVENT    const void
+#endif
 
 #define TRACE_(...) // PJ_LOG(6, (THIS_FILE, ##__VA_ARGS__))
 
@@ -449,7 +458,7 @@ static void set_device_offline(const char *dev_id)
 }
 
 /* UPnP client callback. */
-static int client_cb(Upnp_EventType event_type, const void *event,
+static int client_cb(Upnp_EventType event_type, UPNP_CB_EVENT *event,
                      void * user_data)
 {
     /* Ignore if already uninitialized or incorrect user data. */
@@ -955,7 +964,7 @@ PJ_DEF(pj_status_t)pj_upnp_del_port_mapping(const pj_sockaddr *mapped_addr)
     return status;
 }
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && PJNATH_AUTO_LINK_UPNP_LIBS
 #   pragma comment(lib, "libupnp")
 #   pragma comment(lib, "libixml")
 #   pragma comment(lib, "libpthread")

@@ -31,6 +31,8 @@ struct test_result
     pj_status_t last_status;
     unsigned    conn_status_cnt;
     pj_status_t last_conn_status;
+    pj_uint32_t last_conn_id;
+    pj_sockaddr last_conn_peer;
 };
 
 struct test_session
@@ -309,8 +311,6 @@ static void turn_on_connection_status(pj_turn_sock *turn_sock,
 {
     struct test_session *sess;
 
-    PJ_UNUSED_ARG(conn_id);
-    PJ_UNUSED_ARG(peer_addr);
     PJ_UNUSED_ARG(addr_len);
 
     sess = (struct test_session*) pj_turn_sock_get_user_data(turn_sock);
@@ -319,6 +319,8 @@ static void turn_on_connection_status(pj_turn_sock *turn_sock,
 
     sess->result.conn_status_cnt++;
     sess->result.last_conn_status = status;
+    sess->result.last_conn_id = conn_id;
+    pj_sockaddr_cp(&sess->result.last_conn_peer, peer_addr);
 
     if (sess->destroy_on_conn_status && !sess->destroy_called) {
         sess->destroy_called = PJ_TRUE;
@@ -968,11 +970,13 @@ static int destroy_in_rx_data_test(pj_stun_config *stun_cfg,
 /////////////////////////////////////////////////////////////////////
 
 /* ConnectionBind result (RFC 6062) is reported, and the data connection
- * may be released while its read is being handled.
+ * may be released while its read is being handled. With stale_nonce, the
+ * request is retried after a 438 and the retry times out.
  */
 static int conn_bind_test(pj_stun_config *stun_cfg,
                           pj_bool_t use_ipv6,
-                          pj_bool_t accept_bind)
+                          pj_bool_t accept_bind,
+                          pj_bool_t stale_nonce)
 {
     struct test_session_cfg test_cfg =
     {
@@ -992,12 +996,13 @@ static int conn_bind_test(pj_stun_config *stun_cfg,
     enum { TIMEOUT = 60 };
     pj_turn_session_info info;
     struct test_session *sess;
-    pj_sockaddr peer_addr;
+    pj_sockaddr peer_addr, connect_addr;
     pj_time_val tstart;
     int rc;
 
     PJ_LOG(3,("", "  ConnectionBind %s test (%s)",
-              accept_bind?"success":"failure", use_ipv6?"IPv6":"IPv4"));
+              stale_nonce? "stale nonce" : (accept_bind?"success":"failure"),
+              use_ipv6?"IPv6":"IPv4"));
 
     set_server_flag(&test_cfg, use_ipv6, PJ_TURN_TP_TCP);
 
@@ -1007,6 +1012,7 @@ static int conn_bind_test(pj_stun_config *stun_cfg,
 
     sess->test_srv->turn_respond_connect = PJ_TRUE;
     sess->test_srv->turn_accept_conn_bind = accept_bind;
+    sess->test_srv->turn_stale_conn_bind = stale_nonce;
     sess->destroy_on_conn_status = accept_bind;
 
     /* Wait until state is READY */
@@ -1050,6 +1056,10 @@ static int conn_bind_test(pj_stun_config *stun_cfg,
         return -310;
     }
 
+    /* The caller may reuse its peer address once connect returns */
+    pj_sockaddr_cp(&connect_addr, &peer_addr);
+    pj_sockaddr_set_port(&peer_addr, 4321);
+
     /* Connect succeeds, then the server answers the data connection's
      * ConnectionBind.
      */
@@ -1074,6 +1084,30 @@ static int conn_bind_test(pj_stun_config *stun_cfg,
                   sess->result.last_conn_status));
         destroy_session(sess);
         return -320;
+    }
+
+    if (pj_sockaddr_cmp(&sess->result.last_conn_peer, &connect_addr) != 0) {
+        char addr1[PJ_INET6_ADDRSTRLEN+10], addr2[PJ_INET6_ADDRSTRLEN+10];
+
+        PJ_LOG(3,("", "    error: connection status for peer %s, "
+                  "expecting %s",
+                  pj_sockaddr_print(&sess->result.last_conn_peer, addr1,
+                                    sizeof(addr1), 3),
+                  pj_sockaddr_print(&connect_addr, addr2, sizeof(addr2), 3)));
+        destroy_session(sess);
+        return -325;
+    }
+
+    if (stale_nonce &&
+        (sess->test_srv->turn_stat.rx_conn_bind_cnt != 2 ||
+         sess->result.last_conn_id != 1))
+    {
+        PJ_LOG(3,("", "    error: expecting a retried ConnectionBind for "
+                  "connection 1, got %u request(s), connection %u",
+                  sess->test_srv->turn_stat.rx_conn_bind_cnt,
+                  sess->result.last_conn_id));
+        destroy_session(sess);
+        return -330;
     }
 
     /* Wait for the graceful deallocation before releasing the session */
@@ -1166,11 +1200,16 @@ int turn_sock_test(void *p)
 
     /* TCP peer connections (RFC 6062) need TCP to the server */
     if (tp_type == PJ_TURN_TP_TCP) {
-        rc = conn_bind_test(&app_sess.stun_cfg, USE_IPV6, PJ_FALSE);
+        rc = conn_bind_test(&app_sess.stun_cfg, USE_IPV6, PJ_FALSE,
+                            PJ_FALSE);
         if (rc != 0)
             goto on_return;
 
-        rc = conn_bind_test(&app_sess.stun_cfg, USE_IPV6, PJ_TRUE);
+        rc = conn_bind_test(&app_sess.stun_cfg, USE_IPV6, PJ_TRUE, PJ_FALSE);
+        if (rc != 0)
+            goto on_return;
+
+        rc = conn_bind_test(&app_sess.stun_cfg, USE_IPV6, PJ_FALSE, PJ_TRUE);
         if (rc != 0)
             goto on_return;
     }
