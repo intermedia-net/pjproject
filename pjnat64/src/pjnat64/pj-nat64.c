@@ -453,7 +453,7 @@ static void map_ipv4_with_ipv6(pj_pool_t *pool, pj_str_t *dst, pj_str_t *src)
 
         /* Step 2. Map address with "::/96" subnet */
         memcpy(&in6_addr, &prefix[0], sizeof(prefix));
-        char *ptr = &in6_addr;
+        char *ptr = (char *)&in6_addr;
         memcpy(ptr + 12, &in_addr, sizeof(in_addr));
 
         /* Step 3. Print result */
@@ -530,7 +530,7 @@ static void map_ipv6_with_ipv4(pj_pool_t *pool, pj_str_t *dst, pj_str_t *src)
 
         /* Step 3. Map address with "::/96" subnet */
         memset(&in_addr, 0, sizeof(in_addr));
-        char *ptr = &in6_addr;
+        char *ptr = (char *)&in6_addr;
         memcpy(&in_addr, ptr + 12, sizeof(in_addr));
 
         /* Step 5. Print result */
