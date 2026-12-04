@@ -254,8 +254,14 @@ PJ_DEF(void) pjmedia_rtp_session_update2( pjmedia_rtp_session *ses,
 
     if (pj_ntohl(hdr->ssrc) != ses->peer_ssrc) {
         seq_st.status.flag.badssrc = -1;
-        if (!ses->has_peer_ssrc)
+        if (!ses->has_peer_ssrc) {
+            pj_uint16_t seq = pj_ntohs(hdr->seq);
+
+            /* New source has its own seq, accept its first pkt in order */
             ses->peer_ssrc = pj_ntohl(hdr->ssrc);
+            pjmedia_rtp_seq_restart(&ses->seq_ctrl, seq);
+            ses->seq_ctrl.max_seq = (pj_uint16_t)(seq - 1);
+        }
     }
 
     /* Check payload type. */

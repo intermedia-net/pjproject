@@ -1896,6 +1896,7 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
     pj_bool_t check_pt;
     pj_status_t status;
     pj_bool_t pkt_discarded = PJ_FALSE;
+    pj_bool_t ssrc_changed = PJ_FALSE;
 
     /* Check for errors */
     if (bytes_read < 0) {
@@ -2036,6 +2037,7 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
                       "Changed RTP peer SSRC %d (previously %d)",
                       channel->rtp.peer_ssrc, stream->rtcp.peer_ssrc));
             stream->rtcp.peer_ssrc = channel->rtp.peer_ssrc;
+            ssrc_changed = PJ_TRUE;
         }
 
 
@@ -2075,6 +2077,11 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
      * when RTP session is restarted.
      */
     pj_mutex_lock( stream->jb_mutex );
+    if (ssrc_changed) {
+        pjmedia_nack_buffer_reset(stream->nack_buffer);
+        pjmedia_jbuf_reset(stream->jb);
+        PJ_LOG(4,(stream->port.info.name.ptr, "Jitter buffer reset"));
+    }
     if (seq_st.status.flag.restart) {
         pjmedia_nack_buffer_reset(stream->nack_buffer);
         status = pjmedia_jbuf_reset(stream->jb);
@@ -2270,8 +2277,17 @@ on_return:
     if (stream->rtcp.peer_ssrc == 0)
         stream->rtcp.peer_ssrc = channel->rtp.peer_ssrc;
 
-    pjmedia_rtcp_rx_rtp2(&stream->rtcp, pj_ntohs(hdr->seq),
-                         pj_ntohl(hdr->ts), payloadlen, pkt_discarded);
+    {
+        pjmedia_rtcp_rx_rtp_param prm;
+
+        pjmedia_rtcp_rx_rtp_param_default(&prm);
+        prm.seq = pj_ntohs(hdr->seq);
+        prm.ts = pj_ntohl(hdr->ts);
+        prm.payload = payloadlen;
+        prm.discarded = pkt_discarded;
+        prm.ssrc_changed = ssrc_changed;
+        pjmedia_rtcp_rx_rtp3(&stream->rtcp, &prm);
+    }
 
     /* RTCP-FB generic NACK */
     if (stream->rtcp.received >= 10 && seq_st.diff > 1 &&

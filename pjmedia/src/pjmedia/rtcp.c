@@ -298,6 +298,7 @@ PJ_DEF(void) pjmedia_rtcp_fini(pjmedia_rtcp_session *sess)
 
 static void rtcp_init_seq(pjmedia_rtcp_session *sess)
 {
+    sess->loss_prior = sess->stat.rx.loss;
     sess->received = 0;
     sess->exp_prior = 0;
     sess->rx_prior = 0;
@@ -318,7 +319,30 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *sess,
                                   unsigned rtp_ts,
                                   unsigned payload,
                                   pj_bool_t discarded)
-{   
+{
+    pjmedia_rtcp_rx_rtp_param prm;
+
+    pjmedia_rtcp_rx_rtp_param_default(&prm);
+    prm.seq = seq;
+    prm.ts = rtp_ts;
+    prm.payload = payload;
+    prm.discarded = discarded;
+    pjmedia_rtcp_rx_rtp3(sess, &prm);
+}
+
+PJ_DEF(void) pjmedia_rtcp_rx_rtp_param_default(
+                                    pjmedia_rtcp_rx_rtp_param *prm)
+{
+    pj_bzero(prm, sizeof(*prm));
+}
+
+PJ_DEF(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *sess,
+                                  const pjmedia_rtcp_rx_rtp_param *prm)
+{
+    unsigned seq = prm->seq;
+    unsigned rtp_ts = prm->ts;
+    unsigned payload = prm->payload;
+    pj_bool_t discarded = prm->discarded;
     pj_timestamp ts;
     pj_uint32_t arrival;
     pj_int32_t transit;
@@ -331,7 +355,11 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *sess,
     if (sess->stat.rx.pkt == 0) {
         /* Init sequence for the first time. */
         pjmedia_rtp_seq_init(&sess->seq_ctrl, (pj_uint16_t)seq);
-    } 
+    } else if (prm->ssrc_changed) {
+        /* New source has its own seq */
+        pjmedia_rtp_seq_init(&sess->seq_ctrl, (pj_uint16_t)seq);
+        rtcp_init_seq(sess);
+    }
 
     sess->stat.rx.pkt++;
     sess->stat.rx.bytes += payload;
@@ -382,8 +410,9 @@ PJ_DEF(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *sess,
                    (sess->seq_ctrl.cycles & 0xFFFF0000L);
         expected = last_seq - sess->seq_ctrl.base_seq;
 
+        loss = sess->loss_prior;
         if (expected > sess->received)
-            loss = expected - sess->received;
+            loss += expected - sess->received;
 
         if (loss > sess->stat.rx.loss)
             count = loss - sess->stat.rx.loss;
