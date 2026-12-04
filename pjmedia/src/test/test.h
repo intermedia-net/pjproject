@@ -41,6 +41,7 @@
 
 int session_test(void);
 int rtp_test(void);
+int rtp_ssrc_switch_test(void);
 int sdp_test(void);
 int jbuf_main(void);
 int nack_buffer_test(void);

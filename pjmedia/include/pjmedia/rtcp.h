@@ -256,6 +256,8 @@ typedef struct pjmedia_rtcp_session
     pj_uint32_t             received;   /**< # pkt received                 */
     pj_uint32_t             exp_prior;  /**< # pkt expected at last interval*/
     pj_uint32_t             rx_prior;   /**< # pkt received at last interval*/
+    pj_uint32_t             loss_prior; /**< # pkt lost before last SSRC
+                                             change.                        */
     pj_int32_t              transit;    /**< Rel transit time for prev pkt  */
     pj_uint32_t             jitter;     /**< Scaled jitter                  */
     pj_time_val             tv_base;    /**< Base time, in seconds.         */
@@ -405,6 +407,41 @@ PJ_DECL(void) pjmedia_rtcp_rx_rtp2(pjmedia_rtcp_session *session,
                                    unsigned ts,
                                    unsigned payload,
                                    pj_bool_t discarded);
+
+
+/**
+ * Parameters for pjmedia_rtcp_rx_rtp3().
+ */
+typedef struct pjmedia_rtcp_rx_rtp_param
+{
+    unsigned    seq;        /**< RTP sequence, in host byte order.      */
+    unsigned    ts;         /**< RTP timestamp, in host byte order.     */
+    unsigned    payload;    /**< Size of the payload.                   */
+    pj_bool_t   discarded;  /**< The packet is discarded.               */
+    pj_bool_t   ssrc_changed; /**< The packet has a new peer SSRC.      */
+
+} pjmedia_rtcp_rx_rtp_param;
+
+
+/**
+ * Initialize pjmedia_rtcp_rx_rtp_param with default values.
+ *
+ * @param prm       The parameters.
+ */
+PJ_DECL(void) pjmedia_rtcp_rx_rtp_param_default(
+                                    pjmedia_rtcp_rx_rtp_param *prm);
+
+
+/**
+ * Call this function everytime an RTP packet is received to let the RTCP
+ * session do its internal calculations. Same as pjmedia_rtcp_rx_rtp2(),
+ * with the parameters in a struct.
+ *
+ * @param session   The session.
+ * @param prm       The parameters.
+ */
+PJ_DECL(void) pjmedia_rtcp_rx_rtp3(pjmedia_rtcp_session *session,
+                                   const pjmedia_rtcp_rx_rtp_param *prm);
 
 
 /**
