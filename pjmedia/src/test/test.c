@@ -94,6 +94,7 @@ int test_main(void)
 #endif
     //DO_TEST(sdp_test (&caching_pool.factory));
     //DO_TEST(rtp_test(&caching_pool.factory));
+    DO_TEST(rtp_ssrc_switch_test());
     //DO_TEST(session_test (&caching_pool.factory));
 #if HAS_JBUF_TEST
     DO_TEST(jbuf_main());
