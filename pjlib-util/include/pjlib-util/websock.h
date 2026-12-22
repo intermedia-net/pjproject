@@ -55,16 +55,22 @@ PJ_BEGIN_DECL
 #define PJ_WEBSOCK_MAX_HEADERS      16
 
 /** Default maximum receive message size (256 KB). */
-#define PJ_WEBSOCK_MAX_RX_MSG_SIZE  (256 * 1024)
+#ifndef PJ_WEBSOCK_MAX_RX_MSG_SIZE
+#   define PJ_WEBSOCK_MAX_RX_MSG_SIZE   (256 * 1024)
+#endif
 
 /** Default receive buffer size (64 KB).
  *  Sized to handle typical real-time API messages (e.g., audio deltas up to
  *  ~50 KB) in a single read, avoiding incremental frame accumulation.
  */
-#define PJ_WEBSOCK_RX_BUF_SIZE      (64 * 1024)
+#ifndef PJ_WEBSOCK_RX_BUF_SIZE
+#   define PJ_WEBSOCK_RX_BUF_SIZE       (64 * 1024)
+#endif
 
 /** Default transmit buffer size (64 KB). */
-#define PJ_WEBSOCK_TX_BUF_SIZE      (64 * 1024)
+#ifndef PJ_WEBSOCK_TX_BUF_SIZE
+#   define PJ_WEBSOCK_TX_BUF_SIZE       (64 * 1024)
+#endif
 
 /** Default ping interval in seconds. 0 to disable. */
 #define PJ_WEBSOCK_DEFAULT_PING_INTERVAL  30
@@ -176,6 +182,9 @@ typedef struct pj_websock_param
      * infrastructure fields (ioqueue, timer_heap, cb, user_data) are
      * overridden internally by the WebSocket layer. When verify_peer is
      * set, the server certificate must also match the URL host.
+     *
+     * The parameters are copied, so the caller may free them once
+     * #pj_websock_create() returns.
      */
     pj_ssl_sock_param   *ssl_param;
 
@@ -274,7 +283,8 @@ PJ_DECL(pj_status_t) pj_websock_connect(
  * @param data      Pointer to the payload data.
  * @param len       Length of the payload data.
  *
- * @return          PJ_SUCCESS on success, or the appropriate error code.
+ * @return          PJ_SUCCESS on success, PJ_EINVALIDOP if the WebSocket
+ *                  is not open, or the appropriate error code.
  */
 PJ_DECL(pj_status_t) pj_websock_send(pj_websock *ws,
                                      pj_websock_opcode opcode,

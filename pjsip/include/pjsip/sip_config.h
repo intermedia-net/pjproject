@@ -390,6 +390,16 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 /**
  * Maximum packet length. We set it more than MTU since a SIP PDU
  * containing presence information can be quite large (>1500).
+ *
+ * An incoming message that does not fit is dropped, and a request whose
+ * headers fit is answered with 513 Message Too Large. A datagram that fills
+ * the receive buffer is treated as not fitting, unless its Content-Length
+ * shows that it is complete.
+ *
+ * On TCP and TLS, the connection is also closed if the headers do not fit, or
+ * if the rest of the message is larger than 65535 bytes or takes longer than
+ * PJSIP_TD_TIMEOUT to arrive. Increase this value if larger messages are
+ * expected.
  */
 #ifndef PJSIP_MAX_PKT_LEN
 #   define PJSIP_MAX_PKT_LEN            4000
@@ -1241,9 +1251,13 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #define PJSIP_MAX_TSX_KEY_LEN           (PJSIP_MAX_URL_SIZE*2)
 
 /* User agent's pool setting. */
-#define PJSIP_POOL_LEN_USER_AGENT       1024
+#ifndef PJSIP_POOL_LEN_USER_AGENT
+#   define PJSIP_POOL_LEN_USER_AGENT       1024
+#endif
 /* User agent's pool setting. */
-#define PJSIP_POOL_INC_USER_AGENT       1024
+#ifndef PJSIP_POOL_INC_USER_AGENT
+#   define PJSIP_POOL_INC_USER_AGENT       1024
+#endif
 
 /** Message/URL related constants. */
 #define PJSIP_MAX_CALL_ID_LEN           pj_GUID_STRING_LENGTH()
@@ -1255,9 +1269,13 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
 #define PJSIP_MAX_HNAME_LEN             64
 
 /** Dialog's pool setting. */
-#define PJSIP_POOL_LEN_DIALOG           4000
+#ifndef PJSIP_POOL_LEN_DIALOG
+#   define PJSIP_POOL_LEN_DIALOG           4000
+#endif
 /** Dialog's pool setting. */
-#define PJSIP_POOL_INC_DIALOG           4000
+#ifndef PJSIP_POOL_INC_DIALOG
+#   define PJSIP_POOL_INC_DIALOG           4000
+#endif
 
 /** Maximum header types. */
 #define PJSIP_MAX_HEADER_TYPES          72

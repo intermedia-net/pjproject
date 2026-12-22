@@ -110,6 +110,7 @@ static pjsip_module send_recv_module =
     &my_on_rx_response,                 /* on_rx_response()     */
     NULL,                               /* on_tsx_state()       */
 };
+static pj_bool_t send_recv_reg_busy;
 
 
 static pj_bool_t my_on_rx_request(pjsip_rx_data *rdata)
@@ -218,16 +219,11 @@ int transport_send_recv_test( pjsip_transport_type_e tp_type,
     PJ_LOG(3,(THIS_FILE, "  single message round-trip test..."));
 
     /* Register out test module to receive the message (if necessary). */
-    pj_enter_critical_section();
-    if (send_recv_module.id == -1) {
-        status = pjsip_endpt_register_module( endpt, &send_recv_module );
-        if (status != PJ_SUCCESS) {
-            pj_leave_critical_section();
-            app_perror("   error: unable to register module", status);
-            return -500;
-        }
+    status = register_module_once(&send_recv_module, &send_recv_reg_busy);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to register module", status);
+        return -500;
     }
-    pj_leave_critical_section();
 
     /* Disable message logging. */
     msg_log_enabled = msg_logger_set_enabled(0);
@@ -257,9 +253,11 @@ int transport_send_recv_test( pjsip_transport_type_e tp_type,
 
     /* Need this to make sure we use our loop transport rather than other
      * loop transport instances created by other test thread (which they
-     * can disappear at any time)
+     * can disappear at any time). For UDP it keeps the sender distinct
+     * from the target: a datagram whose source and destination endpoints
+     * are the same is dropped by some stacks (Zephyr).
      */
-    if (tp_type==PJSIP_TRANSPORT_LOOP_DGRAM) {
+    if (tp_type==PJSIP_TRANSPORT_LOOP_DGRAM || tp_type==PJSIP_TRANSPORT_UDP) {
         pjsip_tpselector tp_sel;
         pj_bzero(&tp_sel, sizeof(tp_sel));
         tp_sel.type = PJSIP_TPSELECTOR_TRANSPORT;
@@ -371,6 +369,7 @@ static pjsip_module rt_module =
     &rt_on_rx_response,                 /* on_rx_response()     */
     NULL,                               /* tsx_handler()        */
 };
+static pj_bool_t rt_reg_busy;
 
 enum
 {
@@ -635,6 +634,17 @@ int transport_rt_test( pjsip_transport_type_e tp_type,
     PJ_UNUSED_ARG(tp_type);
     PJ_UNUSED_ARG(ref_tp);
 
+#if !PJ_HAS_THREADS || !PJTEST_TIME_PASSES_WHEN_BUSY
+    /* Its threads keep the endpoint busy for the whole interval: on a
+     * simulator whose clock stands still while a thread is busy, it never
+     * ends
+     */
+    PJ_LOG(3,(THIS_FILE, "  multithreaded round-trip test skipped: it "
+                         "needs threads and a clock that runs while busy"));
+    *lost = 0;
+    return 0;
+#endif
+
     PJ_LOG(3,(THIS_FILE, "  multithreaded round-trip test (%d threads)...",
                   THREADS));
     PJ_LOG(3,(THIS_FILE, "    this will take approx %d seconds, please wait..",
@@ -644,16 +654,11 @@ int transport_rt_test( pjsip_transport_type_e tp_type,
     logger_enabled = msg_logger_set_enabled(0);
 
     /* Register module (if not yet registered) */
-    pj_enter_critical_section();
-    if (rt_module.id == -1) {
-        status = pjsip_endpt_register_module( endpt, &rt_module );
-        if (status != PJ_SUCCESS) {
-            pj_leave_critical_section();
-            app_perror("   error: unable to register module", status);
-            return -600;
-        }
+    status = register_module_once(&rt_module, &rt_reg_busy);
+    if (status != PJ_SUCCESS) {
+        app_perror("   error: unable to register module", status);
+        return -600;
     }
-    pj_leave_critical_section();
 
     /* Create pool for this test. */
     pool = pjsip_endpt_create_pool(endpt, NULL, 4000, 4000);
@@ -671,8 +676,9 @@ int transport_rt_test( pjsip_transport_type_e tp_type,
     pj_bzero(g_rt[tid].rt_test_data, sizeof(g_rt[tid].rt_test_data));
 
     /* Need to use specific loop transport (otherwise we may get transport
-     * that is being shutdown) */
-    g_rt[tid].rt_transport = tp_type==PJSIP_TRANSPORT_LOOP_DGRAM? ref_tp : NULL;
+     * that is being shutdown); for UDP, see transport_send_recv_test() */
+    g_rt[tid].rt_transport = (tp_type==PJSIP_TRANSPORT_LOOP_DGRAM ||
+                              tp_type==PJSIP_TRANSPORT_UDP)? ref_tp : NULL;
 
     /* Initialize thread data. */
     for (i=0; i<THREADS; ++i) {
@@ -804,6 +810,7 @@ static pjsip_module mod_load_test = {
     NULL,                               /* on_rx_response()     */
     NULL,                               /* tsx_handler()        */
 };
+static pj_bool_t load_test_reg_busy;
 
 
 static pj_bool_t load_on_rx_request(pjsip_rx_data *rdata)
@@ -845,16 +852,11 @@ int transport_load_test(pjsip_transport_type_e tp_type,
 
     PJ_LOG(3,(THIS_FILE, "  transport load test..."));
 
-    pj_enter_critical_section();
-    if (mod_load_test.id == -1) {
-        rc = pjsip_endpt_register_module( endpt, &mod_load_test);
-        if (rc != PJ_SUCCESS) {
-            pj_leave_critical_section();
-            app_perror("error registering module", rc);
-            return -610;
-        }
+    rc = register_module_once(&mod_load_test, &load_test_reg_busy);
+    if (rc != PJ_SUCCESS) {
+        app_perror("error registering module", rc);
+        return -610;
     }
-    pj_leave_critical_section();
     g_lt[tid].err = PJ_FALSE;
     g_lt[tid].next_seq = 0;
 

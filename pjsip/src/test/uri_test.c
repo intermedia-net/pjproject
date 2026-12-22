@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -32,7 +32,9 @@
 #define PARAM_CHAR  ALPHANUM MARK "[]/:&+$"
 
 #define POOL_SIZE       8000
-#if defined(PJ_DEBUG) && PJ_DEBUG!=0
+#if PJTEST_SLOW_CPU
+#   define LOOP_COUNT   2000
+#elif defined(PJ_DEBUG) && PJ_DEBUG!=0
 #   define LOOP_COUNT   10000
 #else
 #   define LOOP_COUNT   40000
@@ -957,6 +959,75 @@ static int simple_uri_test(void)
     return 0;
 }
 
+
+/* Pairs of URIs that must not be reported as equal, in either direction. */
+static struct uri_cmp_test
+{
+    const char *uri1;
+    const char *uri2;
+} uri_cmp_test_array[] =
+{
+    /* RFC 3261 section 19.1.4: a header component present in one URI must be
+     * present in the other one too.
+     */
+    { "sip:user@example.com", "sip:user@example.com?Subject=hi" },
+    { "sip:user@example.com?Subject=hi", "sip:user@example.com?Subject=ho" },
+
+    /* RFC 3966 section 4: 'ext' and 'isub' take part in the comparison. */
+    { "tel:+15551234", "tel:+15551234;ext=99" },
+    { "tel:+15551234;ext=99", "tel:+15551234;ext=98" },
+    { "tel:+15551234", "tel:+15551234;isub=99" },
+    { "tel:+15551234;isub=99", "tel:+15551234;isub=98" }
+};
+
+
+static int uri_cmp_test(void)
+{
+    unsigned i;
+    pj_pool_t *pool;
+    int rc = 0;
+
+    PJ_LOG(3,(THIS_FILE, "  comparison test"));
+
+    pool = pjsip_endpt_create_pool(endpt, "", POOL_SIZE, POOL_SIZE);
+    if (!pool)
+        return -80;
+
+    for (i=0; i<PJ_ARRAY_SIZE(uri_cmp_test_array) && rc==0; ++i) {
+        const char *s1 = uri_cmp_test_array[i].uri1;
+        const char *s2 = uri_cmp_test_array[i].uri2;
+        pj_size_t len1 = pj_ansi_strlen(s1);
+        pj_size_t len2 = pj_ansi_strlen(s2);
+        char *buf1 = (char*) pj_pool_alloc(pool, len1+1);
+        char *buf2 = (char*) pj_pool_alloc(pool, len2+1);
+        pjsip_uri *uri1, *uri2;
+
+        pj_memcpy(buf1, s1, len1+1);
+        pj_memcpy(buf2, s2, len2+1);
+
+        uri1 = pjsip_parse_uri(pool, buf1, len1, 0);
+        uri2 = pjsip_parse_uri(pool, buf2, len2, 0);
+        if (!uri1 || !uri2) {
+            PJ_LOG(3,(THIS_FILE, "   error parsing '%s' or '%s'", s1, s2));
+            rc = -81;
+            break;
+        }
+
+        if (pjsip_uri_cmp(PJSIP_URI_IN_OTHER, uri1, uri2) == PJ_SUCCESS) {
+            PJ_LOG(3,(THIS_FILE, "   '%s' must not match '%s'", s1, s2));
+            rc = -82;
+        } else if (pjsip_uri_cmp(PJSIP_URI_IN_OTHER, uri2, uri1) == PJ_SUCCESS)
+        {
+            PJ_LOG(3,(THIS_FILE, "   '%s' must not match '%s'", s2, s1));
+            rc = -83;
+        }
+    }
+
+    pjsip_endpt_release_pool(endpt, pool);
+    return rc;
+}
+
+
 #if INCLUDE_BENCHMARKS
 static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
 {
@@ -994,11 +1065,11 @@ static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
     pj_highprec_div(kbytes, 100000);
     elapsed = pj_elapsed_time(&zero, &var.parse_time);
     avg_parse = pj_elapsed_usec(&zero, &var.parse_time);
-    pj_highprec_mul(avg_parse, AVERAGE_URL_LEN);
+    pj_highprec_mul(avg_parse, AVERAGE_URL_LEN * 1000);
     pj_highprec_div(avg_parse, var.parse_len);
     if (avg_parse == 0)
         avg_parse = 1;
-    avg_parse = 1000000 / avg_parse;
+    avg_parse = 1000000000 / avg_parse;
 
     PJ_LOG(3,(THIS_FILE,
               "    %u.%u MB of urls parsed in %ld.%03lds (avg=%d urls/sec)",
@@ -1013,11 +1084,11 @@ static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
     pj_highprec_div(kbytes, 100000);
     elapsed = pj_elapsed_time(&zero, &var.print_time);
     avg_print = pj_elapsed_usec(&zero, &var.print_time);
-    pj_highprec_mul(avg_print, AVERAGE_URL_LEN);
+    pj_highprec_mul(avg_print, AVERAGE_URL_LEN * 1000);
     pj_highprec_div(avg_print, var.parse_len);
     if (avg_print == 0)
         avg_print = 1;
-    avg_print = 1000000 / avg_print;
+    avg_print = 1000000000 / avg_print;
 
     PJ_LOG(3,(THIS_FILE,
               "    %u.%u MB of urls printed in %ld.%03lds (avg=%d urls/sec)",
@@ -1035,9 +1106,9 @@ static int uri_benchmark(unsigned *p_parse, unsigned *p_print, unsigned *p_cmp)
     if (PJ_HIGHPREC_VALUE_IS_ZERO(avg_cmp) || var.cmp_len == 0) {
         avg_cmp = 0;
     } else {
-        pj_highprec_mul(avg_cmp, AVERAGE_URL_LEN);
+        pj_highprec_mul(avg_cmp, AVERAGE_URL_LEN * 1000);
         pj_highprec_div(avg_cmp, var.cmp_len);
-        avg_cmp = 1000000 / avg_cmp;
+        avg_cmp = 1000000000 / avg_cmp;
     }
 
     PJ_LOG(3,(THIS_FILE,
@@ -1057,6 +1128,7 @@ on_return:
 
 int uri_test(void)
 {
+#if INCLUDE_BENCHMARKS
     enum { COUNT = 1, DETECT=0, PARSE=1, PRINT=2 };
     struct {
         unsigned parse;
@@ -1066,9 +1138,14 @@ int uri_test(void)
     unsigned i, max;
     pj_ssize_t avg_len;
     char desc[200];
+#endif
     pj_status_t status;
 
     status = simple_uri_test();
+    if (status != PJ_SUCCESS)
+        return status;
+
+    status = uri_cmp_test();
     if (status != PJ_SUCCESS)
         return status;
 

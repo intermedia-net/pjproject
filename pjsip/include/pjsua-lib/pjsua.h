@@ -1696,6 +1696,17 @@ typedef struct pjsua_callback
      * See also on_call_replace_request2() callback for the version
      * with \a pjsua_call_setting in the argument list.
      *
+     * The library does not check whether the sender is authorized to
+     * replace the call (RFC 3891 Section 3), as a user agent normally
+     * does not authenticate incoming requests (that is usually done by
+     * the SIP server). Application that needs this check should implement
+     * it in this callback, e.g. based on the P-Asserted-Identity (RFC 3325)
+     * of a request received from a trusted SIP server, and reject the
+     * request when the check fails. If neither this callback nor
+     * on_call_replace_request2() is implemented, the replacement is
+     * accepted without this check. A request to replace a call that is
+     * being hung up is declined with 603 without calling this callback.
+     *
      * @param call_id       The call ID to be replaced.
      * @param rdata         The incoming INVITE request to replace the call.
      * @param st_code       Status code to be set by application. Application
@@ -1710,6 +1721,8 @@ typedef struct pjsua_callback
     /**
      * Notify application about incoming INVITE with Replaces header.
      * Application may reject the request by setting non-2xx code.
+     * See also on_call_replace_request() about checking that the sender
+     * is authorized to replace the call.
      *
      * @param call_id       The call ID to be replaced.
      * @param rdata         The incoming INVITE request to replace the call.
@@ -2288,10 +2301,10 @@ typedef struct pjsua_callback
     pjsua_med_tp_state_cb on_call_media_transport_state;
 
     /**
-     * This callback is called to report error in ICE media transport.
-     * Currently it is used to report TURN Refresh error.
+     * This callback is called to report error in ICE media transport,
+     * i.e: TURN Refresh failure or STUN keep-alive failure.
      *
-     * @param index     Transport index.
+     * @param index     The call ID.
      * @param op        Operation which trigger the failure.
      * @param status    Error status.
      * @param param     Additional info about the event. Currently this will
@@ -5039,6 +5052,15 @@ typedef struct pjsua_acc_config
      * transmission will be started as soon as response to these requests
      * is sent (or received).
      *
+     * The setting is also re-applied whenever the video stream is
+     * recreated, e.g. by a re-INVITE or UPDATE that changes the media,
+     * including for local re-INVITEs. This overrides an earlier
+     * #PJSUA_CALL_VID_STRM_STOP_TRANSMIT, which only pauses the current
+     * stream locally and is not signalled to the remote party. If the
+     * capture device cannot be set up when the stream is recreated,
+     * outgoing video stays paused while the media remains up for
+     * receiving.
+     *
      * Regardless of the value of this setting, application can start and
      * stop outgoing video transmission with #pjsua_call_set_vid_strm().
      *
@@ -6558,7 +6580,9 @@ typedef enum pjsua_call_vid_strm_op
      * Start transmitting video stream. This will cause previously
      * stopped stream to start transmitting again. Note that no
      * re-INVITE/UPDATE is to be transmitted to remote since this
-     * operation only operates on local stream.
+     * operation only operates on local stream. This can also be used
+     * to retry outgoing video transmission after the capture device
+     * could not be set up during stream (re)creation.
      */
     PJSUA_CALL_VID_STRM_START_TRANSMIT,
 
@@ -6567,6 +6591,12 @@ typedef enum pjsua_call_vid_strm_op
      * be paused in TX direction, causing it to stop sending any video
      * packets. No re-INVITE/UPDATE is to be transmitted to remote
      * with this operation.
+     *
+     * The pause only applies to the current stream: it is not signalled
+     * to the remote party and is overridden when the video stream is
+     * recreated (e.g. by a re-INVITE or UPDATE) while the account's
+     * \a vid_out_auto_transmit setting is enabled, which starts
+     * outgoing video transmission again.
      */
     PJSUA_CALL_VID_STRM_STOP_TRANSMIT,
 
@@ -9542,13 +9572,13 @@ PJ_DECL(pj_status_t) pjsua_recorder_create(const pj_str_t *filename,
  * @return           PJ_SUCCESS on success.
  */
 PJ_DECL(pj_status_t) pjsua_tone_detector_create(
-				   void (*cb)(pjmedia_port *port,
-					      void *usr_data,
-					      const pjmedia_tone_detect_event *event),
-				   void *usr_data,
-				   const unsigned *freqs,
-				   unsigned n_freqs,
-				   pjsua_recorder_id *p_id);
+                            void (*cb)(pjmedia_port *port,
+                                       void *usr_data,
+                                       const pjmedia_tone_detect_event *event),
+                            void *usr_data,
+                            const unsigned *freqs,
+                            unsigned n_freqs,
+                            pjsua_recorder_id *p_id);
 
 /**
  * Destroy a tone detector previously created with

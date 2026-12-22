@@ -1,5 +1,5 @@
 /* 
- * Copyright (C) 2008-2011 Teluu Inc. (http://www.teluu.com)
+ * Copyright (C) 2008-2026 Teluu Inc. (http://www.teluu.com)
  * Copyright (C) 2003-2008 Benny Prijono <benny@prijono.org>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -429,6 +429,12 @@ struct pj_ice_sess_check
      * STUN transaction.
      */
     pj_status_t          err_code;
+
+    /**
+     * Flag to indicate that, in regular nomination, this check has been
+     * selected to be sent with USE-CANDIDATE by the periodic check.
+     */
+    pj_bool_t            nominating;
 };
 
 
@@ -659,7 +665,8 @@ typedef struct pj_ice_sess_options
      * to perform nominated check (connectivity check with USE-CANDIDATE 
      * attribute) after all components have a valid pair.
      *
-     * Default value is PJ_ICE_NOMINATED_CHECK_DELAY.
+     * Default value is PJ_ICE_NOMINATED_CHECK_DELAY. An optional cap
+     * for direct pairs is described in #PJ_ICE_DIRECT_NOMINATION_DELAY.
      */
     unsigned            nominated_check_delay;
 

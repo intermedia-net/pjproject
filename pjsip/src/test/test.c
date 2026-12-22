@@ -124,8 +124,12 @@ static pj_status_t init_report(void)
                      "pjsip-static-bench-%s-%s.htm", PJ_OS_NAME, PJ_CC_NAME);
 
     status = pj_file_open(NULL, tmp, PJ_O_WRONLY, &fd_report);
-    if (status != PJ_SUCCESS)
-        return status;
+    if (status != PJ_SUCCESS) {
+        /* No file system, say: run without the report */
+        PJ_PERROR(3,(THIS_FILE, status, "Report file %s not created", tmp));
+        fd_report = NULL;
+        return PJ_SUCCESS;
+    }
 
     /* Title */
     len = pj_ansi_snprintf(buf, sizeof(buf),
@@ -137,7 +141,8 @@ static pj_status_t init_report(void)
                                "\n", 
                                PJ_VERSION,
                                (PJ_DEBUG ? "Debug" : "Release"));
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Title */
@@ -145,13 +150,15 @@ static pj_status_t init_report(void)
                                "<H1>PJSIP %s (%s) - Static Benchmark</H1>\n", 
                                PJ_VERSION,
                                (PJ_DEBUG ? "Debug" : "Release"));
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
     len = pj_ansi_snprintf(buf, sizeof(buf), 
                                "<P>Below is the benchmark result generated "
                                "by <b>test-pjsip</b> program. The program "
                                "is single-threaded only.</P>\n");
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Write table heading */
@@ -161,7 +168,8 @@ static pj_status_t init_report(void)
                                "      <TD bgColor=\"aqua\" align=\"center\">Value</TD>\n"
                                "      <TD bgColor=\"aqua\" align=\"center\">Description</TD>\n"
                                "  </TR>\n");
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 
     /* Write version */
@@ -214,7 +222,8 @@ void report_sval(const char *name, const char* value, const char *valname,
                                "      <TD>%s</TD>\n"
                                "  </TR>\n",
                                name, value, valname, desc);
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 }
 
 
@@ -229,7 +238,8 @@ void report_ival(const char *name, int value, const char *valname,
                                "      <TD>%s</TD>\n"
                                "  </TR>\n",
                                name, value, valname, desc);
-    pj_file_write(fd_report, buf, &len);
+    if (fd_report)
+        pj_file_write(fd_report, buf, &len);
 
 }
 
@@ -272,62 +282,126 @@ void restore_test_endpt(void)
  * outside: pjsip_endpt_register_module() takes a mutex, may sleep for
  * 100ms when the endpoint is already running, and runs the module's
  * load()/start() callbacks, none of which may happen while the critical
- * section is held (see pj_enter_critical_section()). This follows
- * register_modules() in tsx_uas_test.c.
+ * section is held (see pj_enter_critical_section()).
+ *
+ * The module ID alone doesn't tell that the module is ready, as it is set
+ * before load() is called.
  */
-static int ua_init_claimed;
-static int inv_usage_init_claimed;
+static pj_bool_t ua_init_busy;
+static pj_bool_t inv_usage_init_busy;
 
-/* Wait for the thread that claimed the initialization to finish it. */
-static pj_status_t wait_module_ready(pjsip_module *mod)
+/* Returns PJ_TRUE if the caller is to initialize the module and then call
+ * end_module_init(), or PJ_FALSE if the module is ready. Waits while another
+ * thread is initializing it.
+ */
+static pj_bool_t begin_module_init(const pjsip_module *mod, pj_bool_t *busy)
 {
-    unsigned i;
+    for (;;) {
+        pj_bool_t wait, claimed;
 
-    for (i=0; i<20 && mod->id < 0; ++i)
+        pj_enter_critical_section();
+        wait = *busy;
+        claimed = (!wait && mod->id == -1);
+        if (claimed)
+            *busy = PJ_TRUE;
+        pj_leave_critical_section();
+
+        if (!wait)
+            return claimed;
+
         pj_thread_sleep(50);
+    }
+}
 
-    if (mod->id < 0)
-        return PJSIP_ENOTINITIALIZED;
-
-    return PJ_SUCCESS;
+static void end_module_init(pj_bool_t *busy)
+{
+    pj_enter_critical_section();
+    *busy = PJ_FALSE;
+    pj_leave_critical_section();
 }
 
 pj_status_t init_ua_layer(const pjsip_ua_init_param *prm)
 {
-    int claimed;
+    pj_status_t status = PJ_SUCCESS;
 
-    pj_enter_critical_section();
-    if (pjsip_ua_instance()->id != -1) {
-        /* Already initialized, by another test or by pjsua */
-        pj_leave_critical_section();
-        return PJ_SUCCESS;
+    if (begin_module_init(pjsip_ua_instance(), &ua_init_busy)) {
+        status = pjsip_ua_init_module(endpt, prm);
+        end_module_init(&ua_init_busy);
     }
-    claimed = ua_init_claimed++;
-    pj_leave_critical_section();
 
-    if (claimed == 0)
-        return pjsip_ua_init_module(endpt, prm);
-
-    return wait_module_ready(pjsip_ua_instance());
+    return status;
 }
 
 pj_status_t init_inv_usage(const pjsip_inv_callback *cb)
 {
-    int claimed;
+    pj_status_t status = PJ_SUCCESS;
 
-    pj_enter_critical_section();
-    if (pjsip_inv_usage_instance()->id != -1) {
-        pj_leave_critical_section();
-        return PJ_SUCCESS;
+    if (begin_module_init(pjsip_inv_usage_instance(), &inv_usage_init_busy)) {
+        status = pjsip_inv_usage_init(endpt, cb);
+        end_module_init(&inv_usage_init_busy);
     }
-    claimed = inv_usage_init_claimed++;
-    pj_leave_critical_section();
 
-    if (claimed == 0)
-        return pjsip_inv_usage_init(endpt, cb);
-
-    return wait_module_ready(pjsip_inv_usage_instance());
+    return status;
 }
+
+pj_status_t register_module_once(pjsip_module *mod, pj_bool_t *busy)
+{
+    pj_status_t status = PJ_SUCCESS;
+
+    if (begin_module_init(mod, busy)) {
+        status = pjsip_endpt_register_module(endpt, mod);
+        end_module_init(busy);
+    }
+
+    return status;
+}
+
+held_query_t held_query;
+
+static void hold_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
+                         const pjsip_host_info *target, void *token,
+                         pjsip_resolver_callback *cb)
+{
+    PJ_UNUSED_ARG(resolver);
+    PJ_UNUSED_ARG(pool);
+    PJ_UNUSED_ARG(target);
+
+    held_query.started = PJ_TRUE;
+    held_query.token = token;
+    held_query.cb = cb;
+}
+
+pjsip_ext_resolver held_resolver = { &hold_resolve };
+
+void held_query_add_addr(pjsip_server_addresses *addr,
+                         pjsip_transport_type_e type)
+{
+    pjsip_server_address_record *e = &addr->entry[addr->count++];
+    int af = (type & PJSIP_TRANSPORT_IPV6) ? pj_AF_INET6() : pj_AF_INET();
+
+    e->type = type;
+    e->name = pj_str(af == pj_AF_INET6() ? "::1" : "127.0.0.1");
+    pj_sockaddr_init(af, &e->addr, &e->name, 9);
+    e->addr_len = pj_sockaddr_get_len(&e->addr);
+}
+
+void held_query_answer(pj_bool_t resolved)
+{
+    pjsip_server_addresses addr;
+
+    if (!held_query.cb)
+        return;
+
+    pj_bzero(&addr, sizeof(addr));
+    held_query_add_addr(&addr, PJSIP_TRANSPORT_UDP);
+
+    if (resolved)
+        (*held_query.cb)(PJ_SUCCESS, held_query.token, &addr);
+    else
+        (*held_query.cb)(PJ_ERESOLVE, held_query.token, NULL);
+    held_query.cb = NULL;
+}
+
 
 
 int test_main(int argc, char *argv[])
@@ -397,6 +471,14 @@ int test_main(int argc, char *argv[])
     UT_ADD_TEST(&test_app.ut_app, txdata_test, 0);
 #endif
 
+#if INCLUDE_AUTH_SRV_TEST
+    UT_ADD_TEST(&test_app.ut_app, auth_srv_test, 0);
+#endif
+
+#if INCLUDE_AUTH_AKA_TEST
+    UT_ADD_TEST(&test_app.ut_app, auth_aka_test, 0);
+#endif
+
 #if INCLUDE_DLG_CORE_TEST
     UT_ADD_TEST(&test_app.ut_app, dlg_core_test, 0);
     /* Exclusive, as it changes the resolver */
@@ -429,9 +511,30 @@ int test_main(int argc, char *argv[])
 #endif
 
 #if INCLUDE_TSX_TEST
-    PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1, &tp),
-                    NULL, goto on_return);
-    tsx_test[tsx_test_cnt].port = tp->local_name.port;
+    {
+        /* Two UDP transports, the target being the one the manager does
+         * not send from: a datagram whose source and destination endpoints
+         * are the same does not arrive on every platform (Zephyr drops it)
+         */
+        pjsip_transport *tp2, *sender;
+        pj_sockaddr_in rem;
+
+        PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1,
+                                                     &tp),
+                        NULL, goto on_return);
+        PJ_TEST_SUCCESS(rc=pjsip_udp_transport_start(endpt, NULL, NULL, 1,
+                                                     &tp2),
+                        NULL, goto on_return);
+        pj_sockaddr_in_init(&rem, &tp->local_name.host,
+                            (pj_uint16_t)tp->local_name.port);
+        PJ_TEST_SUCCESS(rc=pjsip_endpt_acquire_transport(endpt,
+                                                         PJSIP_TRANSPORT_UDP,
+                                                         &rem, sizeof(rem),
+                                                         NULL, &sender),
+                        NULL, goto on_return);
+        pjsip_transport_dec_ref(sender);
+        tsx_test[tsx_test_cnt].port = (sender == tp ? tp2 : tp)->local_name.port;
+    }
     tsx_test[tsx_test_cnt].tp_type = "udp";
     tsx_test[tsx_test_cnt].type = PJSIP_TRANSPORT_UDP;
     ++tsx_test_cnt;
@@ -469,6 +572,12 @@ int test_main(int argc, char *argv[])
 #if INCLUDE_UDP_TEST
     /* Transport tests share same testing codes which are not reentrant */
     UT_ADD_TEST(&test_app.ut_app, transport_udp_test, 0);
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_rx_overflow_test, 0);
+#if PJ_HAS_THREADS
+    /* Exclusive, as it polls the endpoint and floods its transport */
+    UT_ADD_TEST(&test_app.ut_app, transport_udp_restart_test,
+                PJ_TEST_EXCLUSIVE);
+#endif
 #endif
 
 #if INCLUDE_TCP_TEST

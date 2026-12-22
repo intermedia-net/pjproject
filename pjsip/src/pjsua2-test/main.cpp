@@ -63,13 +63,20 @@ int main()
             authChallengeTests.deferredRespondAfterDelete(true);
             authChallengeTests.digestToPj();
             authChallengeTests.credAuthOtherParam();
+            authChallengeTests.md5AndAkaChallenges();
         }
 
         {
             ObjectLifetimeTests objectLifetimeTests;
 
+            objectLifetimeTests.rejectAnswerWithDifferentOwner();
             objectLifetimeTests.deleteActiveCall();
             objectLifetimeTests.deleteCallCreatingMedia();
+            objectLifetimeTests.rejectHangupWithDifferentOwner();
+            objectLifetimeTests.repeatHangupWhileDisconnecting();
+            objectLifetimeTests.hangupInRemoteDisconnectCallback();
+            objectLifetimeTests.rejectDeferredHangupWithDifferentOwner();
+            objectLifetimeTests.finishDeferredHangupAfterDeletingCall();
             objectLifetimeTests.deleteCallWithLibraryBusy();
             objectLifetimeTests.deleteCallWithDialogBusy();
             objectLifetimeTests.deleteCallWithLibraryBriefBusy();

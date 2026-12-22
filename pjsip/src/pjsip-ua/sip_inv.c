@@ -25,6 +25,7 @@
 #include <pjsip/sip_endpoint.h>
 #include <pjsip/sip_event.h>
 #include <pjsip/sip_multipart.h>
+#include <pjsip/sip_parser.h>
 #include <pjsip/sip_transaction.h>
 #include <pjmedia/sdp.h>
 #include <pjmedia/sdp_neg.h>
@@ -362,7 +363,21 @@ static pj_status_t inv_async_auth_send_impl(
                                 pjsip_tx_data *tdata)
 {
     pjsip_inv_session *inv = (pjsip_inv_session *)user_data;
+    pjsip_dialog *dlg = inv->dlg;
+    pj_status_t status;
+
     PJ_UNUSED_ARG(auth_sess);
+
+    /* The session may have ended, and been destroyed, while the challenge
+     * was pending: the token only keeps the dialog, and inv, readable.
+     */
+    pjsip_dlg_inc_lock(dlg);
+    if (inv->state == PJSIP_INV_STATE_DISCONNECTED) {
+        pjsip_dlg_dec_lock(dlg);
+        pjsip_tx_data_dec_ref(tdata);
+        return PJSIP_ESESSIONTERMINATED;
+    }
+
     /* For initial INVITE auth retry the session must be restarted
      * so that pjsip_inv_send_msg() can accept the new INVITE.
      * In-dialog re-INVITE only needs invite_tsx cleared, which
@@ -373,7 +388,10 @@ static pj_status_t inv_async_auth_send_impl(
     {
         pjsip_inv_uac_restart(inv, PJ_FALSE);
     }
-    return pjsip_inv_send_msg(inv, tdata);
+    status = pjsip_inv_send_msg(inv, tdata);
+    pjsip_dlg_dec_lock(dlg);
+
+    return status;
 }
 
 /* Abandon callback for BYE 401/407: disconnect the session. */
@@ -381,12 +399,17 @@ static void inv_bye_auth_abandon_impl(pjsip_auth_clt_sess *auth_sess,
                                       void *user_data)
 {
     pjsip_inv_session *inv = (pjsip_inv_session *)user_data;
+    pjsip_dialog *dlg = inv->dlg;
     pjsip_event usr_event;
 
     PJ_UNUSED_ARG(auth_sess);
-    PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
-    inv_set_cause(inv, PJSIP_SC_OK, NULL);
-    inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    pjsip_dlg_inc_lock(dlg);
+    if (inv->state != PJSIP_INV_STATE_DISCONNECTED) {
+        PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
+        inv_set_cause(inv, PJSIP_SC_OK, NULL);
+        inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    }
+    pjsip_dlg_dec_lock(dlg);
 }
 
 /* Abandon callback for initial INVITE 401/407: terminate the session. */
@@ -395,12 +418,17 @@ static void inv_initial_invite_auth_abandon_impl(
                                       void *user_data)
 {
     pjsip_inv_session *inv = (pjsip_inv_session *)user_data;
+    pjsip_dialog *dlg = inv->dlg;
     pjsip_event usr_event;
 
     PJ_UNUSED_ARG(auth_sess);
-    PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
-    inv_set_cause(inv, PJSIP_SC_UNAUTHORIZED, NULL);
-    inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    pjsip_dlg_inc_lock(dlg);
+    if (inv->state != PJSIP_INV_STATE_DISCONNECTED) {
+        PJSIP_EVENT_INIT_USER(usr_event, NULL, NULL, NULL, NULL);
+        inv_set_cause(inv, PJSIP_SC_UNAUTHORIZED, NULL);
+        inv_set_state(inv, PJSIP_INV_STATE_DISCONNECTED, &usr_event);
+    }
+    pjsip_dlg_dec_lock(dlg);
 }
 
 /*
@@ -546,8 +574,13 @@ static const pjmedia_sdp_session *inv_has_pending_answer(pjsip_inv_session *inv,
 
     /* If SDP negotiator is ready, start negotiation. */
 
-    /* Start nego when appropriate. */
-    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+    /* Start nego when appropriate. Not once the session is disconnected,
+     * e.g. when ACKing a late 2xx: the last reference may then be released
+     * without the dialog lock, and with it the pools holding the SDPs of
+     * the negotiator.
+     */
+    neg_state = (inv->neg && inv->state != PJSIP_INV_STATE_DISCONNECTED) ?
+                pjmedia_sdp_neg_get_state(inv->neg) :
                 PJMEDIA_SDP_NEG_STATE_NULL;
 
     if (neg_state == PJMEDIA_SDP_NEG_STATE_DONE) {
@@ -642,18 +675,23 @@ static pj_status_t inv_send_ack(pjsip_inv_session *inv, pjsip_event *e)
               pjsip_rx_data_get_info(rdata)));
 
     /* Check if we have cached ACK request and if we have sent it.
-     * Must not use the cached ACK if it's still marked as pending
-     * by transport (#1011).
+     * Must not use the cached ACK while an earlier send of it is still in
+     * progress, e.g. pending in the transport (#1011) or completing its
+     * destination resolution on another thread. That send holds a
+     * reference, so only ours is left once it is done.
      */
     if (inv->last_ack && rdata->msg_info.cseq->cseq == inv->last_ack_cseq &&
-        inv->last_ack->tp_info.transport != NULL &&
-        !inv->last_ack->is_pending)
+        pj_atomic_get(inv->last_ack->ref_cnt) == 1 &&
+        inv->last_ack->tp_info.transport != NULL)
     {
         pjsip_tx_data_add_ref(inv->last_ack);
 
-    } else if (mod_inv.cb.on_send_ack) {
+    } else if (mod_inv.cb.on_send_ack &&
+               inv->state != PJSIP_INV_STATE_DISCONNECTED)
+    {
         /* If application handles ACK transmission manually, just notify the
-         * callback
+         * callback. Not once the session is disconnected: it may already
+         * be destroyed, and can't send the ACK of the application.
          */
         PJ_LOG(5,(inv->obj_name, "Received %s, notifying application callback",
                   pjsip_rx_data_get_info(rdata)));
@@ -1253,6 +1291,8 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uac( pjsip_dialog *dlg,
     if (local_sdp) {
         status = inv_create_neg_local_offer(inv, local_sdp);
         if (status != PJ_SUCCESS) {
+            pjsip_endpt_release_pool(dlg->endpt, inv->pool_prov);
+            pjsip_endpt_release_pool(dlg->endpt, inv->pool_active);
             pjsip_dlg_dec_lock(dlg);
             return status;
         }
@@ -1261,6 +1301,8 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uac( pjsip_dialog *dlg,
     /* Register invite as dialog usage. */
     status = pjsip_dlg_add_usage(dlg, &mod_inv.mod, inv);
     if (status != PJ_SUCCESS) {
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_prov);
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_active);
         pjsip_dlg_dec_lock(dlg);
         return status;
     }
@@ -1268,6 +1310,8 @@ PJ_DEF(pj_status_t) pjsip_inv_create_uac( pjsip_dialog *dlg,
     /* Create 100rel handler */
     status = pjsip_100rel_attach(inv);
     if (status != PJ_SUCCESS) {
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_prov);
+        pjsip_endpt_release_pool(dlg->endpt, inv->pool_active);
         pjsip_dlg_dec_lock(dlg);
         return status;
     }
@@ -1430,12 +1474,15 @@ PJ_DEF(pjsip_tdata_sdp_info*) pjsip_tdata_get_sdp_info2(
         return (pjsip_tdata_sdp_info *)tdata->mod_data[mod_inv.mod.id];
     }
     /*
-     * tdata won't usually have a Content-Type header at this point
-     * but we'll check just the same,
+     * The body's own content type is the one sent, a Content-Type header
+     * only counts for a body without one.
      */
-    ctype_hdr = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE, NULL);
-    if (ctype_hdr) {
-        msg_media_type = &ctype_hdr->media;
+    if (tdata->msg->body && tdata->msg->body->content_type.type.slen == 0) {
+        ctype_hdr = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_CONTENT_TYPE,
+                                       NULL);
+        if (ctype_hdr) {
+            msg_media_type = &ctype_hdr->media;
+        }
     }
 
     sdp_info = pjsip_get_sdp_info(tdata->pool,
@@ -2872,14 +2919,20 @@ static pj_status_t inv_check_sdp_in_incoming_msg( pjsip_inv_session *inv,
                 return PJ_SUCCESS;
             }
 
+            /* Retrieve original SDP offer from INVITE request */
+            tdata_sdp_info = pjsip_tdata_get_sdp_info(tsx->last_tx);
+            reoffer_sdp = tdata_sdp_info->sdp;
+            if (!reoffer_sdp) {
+                PJ_LOG(4,(inv->obj_name, "No SDP offer in the request, "
+                          "message body in %s response is ignored",
+                          (st_code/10==18? "early" : "final" )));
+                return PJ_SUCCESS;
+            }
+
             PJ_LOG(4,(inv->obj_name, "Received %s response "
                       "after SDP negotiation has been done in early "
                       "media. Renegotiating SDP..",
                       (st_code/10==18? "early" : "final" )));
-
-            /* Retrieve original SDP offer from INVITE request */
-            tdata_sdp_info = pjsip_tdata_get_sdp_info(tsx->last_tx);
-            reoffer_sdp = tdata_sdp_info->sdp;
 
             /* Feed the original offer to negotiator */
             status = pjmedia_sdp_neg_modify_local_offer2(inv->pool_prov, 
@@ -3442,18 +3495,15 @@ PJ_DEF(pj_status_t) pjsip_inv_set_sdp_answer( pjsip_inv_session *inv,
 
 
 /*
- * End session.
+ * End session, the dialog must be locked.
  */
-PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
-                                            int st_code,
-                                            const pj_str_t *st_text,
-                                            pjsip_tx_data **p_tdata )
+static pj_status_t inv_end_session(pjsip_inv_session *inv,
+                                   int st_code,
+                                   const pj_str_t *st_text,
+                                   pjsip_tx_data **p_tdata)
 {
     pjsip_tx_data *tdata;
     pj_status_t status;
-
-    /* Verify arguments. */
-    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
 
     pj_log_push_indent();
     pjsip_inv_add_ref(inv);
@@ -3574,6 +3624,31 @@ PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
     pjsip_inv_dec_ref(inv);
     pj_log_pop_indent();
     return PJ_SUCCESS;
+}
+
+/*
+ * End session.
+ */
+PJ_DEF(pj_status_t) pjsip_inv_end_session(  pjsip_inv_session *inv,
+                                            int st_code,
+                                            const pj_str_t *st_text,
+                                            pjsip_tx_data **p_tdata )
+{
+    pjsip_dialog *dlg;
+    pj_status_t status;
+
+    /* Verify arguments. */
+    PJ_ASSERT_RETURN(inv && p_tdata, PJ_EINVAL);
+
+    /* Incoming messages may update the session (e.g. its timer) from
+     * another thread, so hold the dialog lock as the other APIs do.
+     */
+    dlg = inv->dlg;
+    pjsip_dlg_inc_lock(dlg);
+    status = inv_end_session(inv, st_code, st_text, p_tdata);
+    pjsip_dlg_dec_lock(dlg);
+
+    return status;
 }
 
 /*
@@ -3802,15 +3877,38 @@ void pjsip_inv_process_hparam(pjsip_inv_session *sess,
         PJSIP_H_CALL_INFO_UNIMP
     };
 
+    const pjsip_parser_const_t *pc = pjsip_parser_const();
+    pj_ssize_t j;
     unsigned i;
     pjsip_hdr *hdr;
 
     PJ_UNUSED_ARG(sess);
     PJ_UNUSED_ARG(verify_hdrs);
 
+    /* The header is added as is, so the name must be a token and the value
+     * must not break the line.
+     */
+    for (j = 0; j < hname->slen; ++j) {
+        if (!pj_cis_match(&pc->pjsip_TOKEN_SPEC, (pj_uint8_t)hname->ptr[j]))
+            break;
+    }
+    if (hname->slen <= 0 || j < hname->slen ||
+        (hvalue->slen > 0 &&
+         (pj_memchr(hvalue->ptr, '\r', hvalue->slen) ||
+          pj_memchr(hvalue->ptr, '\n', hvalue->slen) ||
+          pj_memchr(hvalue->ptr, '\0', hvalue->slen))))
+    {
+        PJ_LOG(4, (THIS_FILE, "Invalid redirection header ignored"));
+        return;
+    }
+
     /* Check if we should reject/ignore the header. */
     for (i = 0; i < PJ_ARRAY_SIZE(ignored_hdrs); i++) {
-        if (!pj_stricmp2(hname, pjsip_hdr_names[ignored_hdrs[i]].name)) {
+        const pjsip_hdr_name_info_t *info = &pjsip_hdr_names[ignored_hdrs[i]];
+
+        if (!pj_stricmp2(hname, info->name) ||
+            (info->sname && !pj_stricmp2(hname, info->sname)))
+        {
             PJ_LOG(4, (THIS_FILE, "Redirection header %.*s ignored",
                                   (int)hname->slen,
                                   hname->ptr));
@@ -4462,7 +4560,12 @@ PJ_DEF(pj_status_t) pjsip_inv_send_msg( pjsip_inv_session *inv,
                             return PJ_EINVALIDOP; });
 
         if (inv->options & PJSIP_INV_REQUIRE_100REL) {
+            /* The 100rel transmission list is shared with PRACK processing
+             * and the retransmission timer, which run under the dialog lock.
+             */
+            pjsip_dlg_inc_lock(inv->dlg);
             status = pjsip_100rel_tx_response(inv, tdata);
+            pjsip_dlg_dec_lock(inv->dlg);
         } else 
         {
             status = pjsip_dlg_send_response(inv->dlg, inv->invite_tsx, tdata);
@@ -4721,7 +4824,9 @@ static void inv_respond_incoming_update(pjsip_inv_session *inv,
         goto on_return;
     }
 
-    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    /* No negotiator yet if no offer has been sent or received */
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
 
     /* If UPDATE doesn't contain SDP, just respond with 200/OK.
      * This is a valid scenario according to session-timer draft.
@@ -5146,7 +5251,8 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
         goto on_return;
     }
 
-    neg_state = pjmedia_sdp_neg_get_state(inv->neg);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
     /* If we're waiting for an answer, respond with 200/OK without SDP */
     if (neg_state == PJMEDIA_SDP_NEG_STATE_LOCAL_OFFER) {
         status = inv_check_sdp_in_incoming_msg(inv, pjsip_rdata_get_tsx(rdata),
@@ -5190,16 +5296,26 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
      * if PRACK contains SDP offer.
      * So if SDP negotiation failed we terminate INVITE transaction
      * with errror 488 "Not Acceptable Here"
+     *
+     * The offer may have been rejected or not processed at all, e.g: the
+     * body is not a valid SDP, so only negotiate if an answer is ready.
      */
-    prack_sdp_status = inv_negotiate_sdp(inv);
+    neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                PJMEDIA_SDP_NEG_STATE_NULL;
+    if (neg_state == PJMEDIA_SDP_NEG_STATE_WAIT_NEGO)
+        prack_sdp_status = inv_negotiate_sdp(inv);
+    else
+        prack_sdp_status = PJMEDIA_SDPNEG_EINSTATE;
     inv->sdp_done_early_rel = PJ_TRUE;
     status = pjsip_dlg_create_response(inv->dlg, rdata, PJSIP_SC_OK, NULL,
                                        &tdata);
     if (status == PJ_SUCCESS) {
         const pjmedia_sdp_session *sdp;
-        status = pjmedia_sdp_neg_get_active_local(inv->neg, &sdp);
-        if (status == PJ_SUCCESS)
+        if (inv->neg &&
+            pjmedia_sdp_neg_get_active_local(inv->neg, &sdp) == PJ_SUCCESS)
+        {
             tdata->msg->body = create_sdp_body(tdata->pool, sdp);
+        }
         pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
     }
     if (prack_sdp_status != PJ_SUCCESS) {
@@ -5208,9 +5324,13 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
         /* SDP negotiation has failed. If negotiator is still
          * stuck at non-DONE state, cancel any ongoing offer.
          */
-        neg_state = pjmedia_sdp_neg_get_state(inv->neg);
-        if (neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
+        neg_state = inv->neg ? pjmedia_sdp_neg_get_state(inv->neg) :
+                    PJMEDIA_SDP_NEG_STATE_NULL;
+        if (neg_state != PJMEDIA_SDP_NEG_STATE_NULL &&
+            neg_state != PJMEDIA_SDP_NEG_STATE_DONE)
+        {
             pjmedia_sdp_neg_cancel_offer(inv->neg);
+        }
 
         /* Terminate the call as we have no way
          * to reply with error code to PRACK
@@ -5225,7 +5345,7 @@ static void inv_respond_incoming_prack(pjsip_inv_session *inv,
 
 on_return:
     if (status == PJ_SUCCESS)
-	pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
+        pjsip_dlg_send_response(inv->dlg, pjsip_rdata_get_tsx(rdata), tdata);
 }
 
 
@@ -5431,6 +5551,12 @@ static pj_bool_t handle_uac_tsx_response(pjsip_inv_session *inv,
 
     pj_assert(tsx->role == PJSIP_UAC_ROLE);
 
+    /* The session has ended and may already be destroyed, while the dialog
+     * stays for the pending transaction: don't resend its request.
+     */
+    if (inv->state == PJSIP_INV_STATE_DISCONNECTED)
+        return PJ_FALSE;
+
     /* Note that 481 response to CANCEL does not terminate dialog usage,
      * but only the transaction.
      *
@@ -5438,8 +5564,7 @@ static pj_bool_t handle_uac_tsx_response(pjsip_inv_session *inv,
      * (e.g. Timer D), which can happen long after the response/timeout
      * was already processed.
      */
-    if (inv->state != PJSIP_INV_STATE_DISCONNECTED &&
-        e->body.tsx_state.prev_state != PJSIP_TSX_STATE_COMPLETED &&
+    if (e->body.tsx_state.prev_state != PJSIP_TSX_STATE_COMPLETED &&
         ((tsx->status_code == PJSIP_SC_CALL_TSX_DOES_NOT_EXIST &&
             tsx->method.id != PJSIP_CANCEL_METHOD) ||
          (tsx->status_code == PJSIP_SC_REQUEST_TIMEOUT &&
@@ -6978,11 +7103,5 @@ static void inv_on_state_disconnected( pjsip_inv_session *inv, pjsip_event *e)
             status = pjsip_dlg_send_response(dlg, tsx, tdata);
             if (status != PJ_SUCCESS) return;
         }
-
-    } else if (tsx->role == PJSIP_ROLE_UAC) {
-        /*
-         * Handle 401/407/408/481/422 response
-         */
-        handle_uac_tsx_response(inv, e);
     }
 }

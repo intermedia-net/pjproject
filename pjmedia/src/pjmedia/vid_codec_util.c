@@ -454,11 +454,14 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_parse_fmtp(
                 }
 
                 /* Decode field and build NAL unit for this param */
-                nal = &h264_fmtp->sprop_param_sets[
-                                          h264_fmtp->sprop_param_sets_len];
                 tmp_len = PJ_ARRAY_SIZE(h264_fmtp->sprop_param_sets) -
                           (int)h264_fmtp->sprop_param_sets_len -
                           PJ_ARRAY_SIZE(start_code);
+                if (tmp_len < PJ_BASE64_TO_BASE256_LEN(tmp_st.slen))
+                    return PJMEDIA_SDP_EINFMTP;
+
+                nal = &h264_fmtp->sprop_param_sets[
+                                          h264_fmtp->sprop_param_sets_len];
                 status = pj_base64_decode(&tmp_st,
                                           nal + PJ_ARRAY_SIZE(start_code),
                                           &tmp_len);
@@ -779,6 +782,12 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_apply_fmtp(
 }
 
 
+/* Upper bound for "max-fs" from an fmtp. The callers derive the resolution
+ * from it as pj_isqrt(max-fs * 8) * 16; a larger value only makes the
+ * max-fs * 8 multiply wrap.
+ */
+#define VPX_MAX_FS                  131072
+
 /* VPX fmtp parser */
 PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
                                     const pjmedia_codec_fmtp *fmtp,
@@ -794,10 +803,15 @@ PJ_DEF(pj_status_t) pjmedia_vid_codec_vpx_parse_fmtp(
 
     for (i = 0; i < fmtp->cnt; ++i) {
         unsigned tmp;
+        unsigned long ul = 0;
 
         if (pj_stricmp(&fmtp->param[i].name, &MAX_FS) == 0) {
-            tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
-            vpx_fmtp->max_fs = PJ_MAX(tmp, vpx_fmtp->max_fs);
+            /* pj_strtoul3() yields ULONG_MAX on overflow */
+            if (pj_strtoul3(&fmtp->param[i].val, &ul, 10) == PJ_EINVAL)
+                continue;
+            if (ul > VPX_MAX_FS)
+                ul = VPX_MAX_FS;
+            vpx_fmtp->max_fs = PJ_MAX((unsigned)ul, vpx_fmtp->max_fs);
         } else if (pj_stricmp(&fmtp->param[i].name, &MAX_FR) == 0) {
             tmp = (unsigned)pj_strtoul(&fmtp->param[i].val);
             vpx_fmtp->max_fr = PJ_MAX(tmp, vpx_fmtp->max_fr);

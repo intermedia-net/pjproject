@@ -635,9 +635,12 @@ struct pjmedia_codec_factory
 
 
 /**
- * Declare maximum codecs
+ * Declare maximum codecs. The codec manager has a descriptor for each,
+ * and every SDP negotiator a table of that size. Default: 32
  */
-#define PJMEDIA_CODEC_MGR_MAX_CODECS        32
+#ifndef PJMEDIA_CODEC_MGR_MAX_CODECS
+#   define PJMEDIA_CODEC_MGR_MAX_CODECS     32
+#endif
 
 
 /**
@@ -1053,6 +1056,10 @@ PJ_INLINE(pj_status_t) pjmedia_codec_modify(pjmedia_codec *codec,
  * split the packet into individual base frames. Each output frames will
  * have ptime that is equal to basic frame ptime (i.e. the value of
  * info.frm_ptime/info.frm_ptime_denum in #pjmedia_codec_param).
+ *
+ * Frame buffers may point into the input packet or into codec-owned
+ * storage. Decode or copy the frames before releasing or reusing the
+ * packet or calling this function again on the same codec instance.
  *
  * @param codec     The codec instance
  * @param pkt       The input packet.

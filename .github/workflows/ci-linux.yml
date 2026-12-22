@@ -3,15 +3,18 @@ on:
   push:
     branches:
       - 'master'
+      - '[0-9]+.[0-9]+.x'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
-# Cancel superseded runs on the same ref (e.g. a force-push to a PR) so they
-# stop holding CI runner slots.
+# Cancel superseded PR runs on the same ref (e.g. a force-push to a PR) so
+# they stop holding CI runner slots. A started master run finishes; a newer
+# push to master replaces only a pending one. Other runs, e.g. on release
+# branches, get a group of their own so every push there gets a full result.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/master') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CI_ARGS: -w 3 --shuffle --stdout-buf 1
@@ -19,6 +22,10 @@ env:
   # Setting CI_RUNNER to empty should disable cirunner
   CI_RUNNER: python ${{ github.workspace }}/cirunner/cirunner.py -t 3600 -o ${{ github.workspace }}/artifacts --
   MAKE_FAST: make -j 3
+  # Added to -fsanitize=address in the Default jobs. GCC's "undefined" group
+  # leaves out float-cast-overflow. Fatal, so a new report fails the job.
+  UBSAN_FLAGS: -fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=undefined,float-cast-overflow
+  UBSAN_OPTIONS: print_stacktrace=1
 jobs:
   # Draft PRs run the build only jobs. Skipping this job skips every test job
   # that needs it.
@@ -105,6 +112,8 @@ jobs:
         fi
     - name: make
       run: $MAKE_FAST
+    - name: pcaputil test
+      run: python3 tests/pcaputil/pcaputil_test.py
     - name: get SSL info
       run: pjlib/bin/pjlib-test-`make infotarget` --config --list | grep SSL
     - name: verify oepnssl is used
@@ -129,7 +138,8 @@ jobs:
         git clone --depth 1 https://github.com/pjsip/cirunner.git
         cirunner/installlinux.sh
     - name: install dependencies
-      run: sudo apt-get update && sudo apt-get install -y swig sip-tester libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev
+      # libupnp-dev: configure then builds pjnath's UPnP support (upnp.c).
+      run: sudo apt-get update && sudo apt-get install -y swig sip-tester libopencore-amrnb-dev libopencore-amrwb-dev libvo-amrwbenc-dev libupnp-dev
     - name: config site
       # Enable RTCP XR so scripts-call/415_call_rtcp_xr.py runs instead of
       # skipping (it skips unless PJMEDIA_HAS_RTCP_XR is compiled in; the
@@ -139,7 +149,7 @@ jobs:
         cp config_site_test.h config_site.h
         echo "#define PJMEDIA_HAS_RTCP_XR 1" >> config_site.h
     - name: configure
-      run: CFLAGS="-g -fPIC -fsanitize=address" CXXFLAGS="-g -fPIC -fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure --enable-libwebrtc-aec3
+      run: CFLAGS="-g -fPIC -fsanitize=address $UBSAN_FLAGS" CXXFLAGS="-g -fPIC -fsanitize=address $UBSAN_FLAGS" LDFLAGS="-rdynamic -fsanitize=address $UBSAN_FLAGS" ./configure --enable-libwebrtc-aec3
     - name: make
       run: $MAKE_FAST
     - name: swig bindings
@@ -197,7 +207,7 @@ jobs:
     - name: config site
       run: cd pjlib/include/pj && cp config_site_test.h config_site.h
     - name: configure
-      run: CFLAGS="-g -fsanitize=address" CXXFLAGS="-fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure
+      run: CFLAGS="-g -fsanitize=address $UBSAN_FLAGS" CXXFLAGS="-fsanitize=address $UBSAN_FLAGS" LDFLAGS="-rdynamic -fsanitize=address $UBSAN_FLAGS" ./configure
     - name: make
       run: $MAKE_FAST
     - name: pjlib-test
@@ -231,7 +241,7 @@ jobs:
     - name: config site
       run: cd pjlib/include/pj && cp config_site_test.h config_site.h
     - name: configure
-      run: CFLAGS="-g -fsanitize=address" CXXFLAGS="-fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure --enable-libwebrtc-aec3
+      run: CFLAGS="-g -fsanitize=address $UBSAN_FLAGS" CXXFLAGS="-fsanitize=address $UBSAN_FLAGS" LDFLAGS="-rdynamic -fsanitize=address $UBSAN_FLAGS" ./configure --enable-libwebrtc-aec3
     - name: make
       run: $MAKE_FAST
     - name: pjmedia-test
@@ -260,6 +270,16 @@ jobs:
       run: sudo apt-get install -y swig
     - name: config site
       run: echo -e "#define PJ_TODO(x)\n" > pjlib/include/pj/config_site.h
+    # Digest AKA without OpenSSL, before the autotools build writes its
+    # headers into the source tree. Only CMake builds the bundled milenage.
+    - name: cmake configure
+      run: >-
+        cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+        -DPJLIB_WITH_SSL=none -DPJSIP_WITH_DIGEST_AKA_AUTH=ON
+    - name: cmake build
+      run: cmake --build build-cmake -j $(nproc) --target pjsua2-test
+    - name: cmake pjsua2-test
+      run: cd build-cmake/pjsip/bin && $CI_RUNNER ./pjsua2-test
     - name: configure
       run: CFLAGS="-fPIC" CXXFLAGS="-fPIC" ./configure --disable-ssl
     - name: make
@@ -777,6 +797,123 @@ jobs:
         name: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}
         path: artifacts
 
+  vid-v4l2-sdl:
+    # Captures from a v4l2loopback camera fed with a known pattern, and checks
+    # the pattern in the frames and in screenshots of the SDL renderer
+    needs: [detect-changes]
+    if: github.event_name != 'pull_request' || needs.detect-changes.outputs.pjmedia_deps == 'true'
+    runs-on: ubuntu-latest
+    name: V4L2+SDL / vid_dev_test,vid_port_test
+    steps:
+    - uses: actions/checkout@v5
+    - name: install dependencies
+      # videodev, which v4l2loopback needs, ships in linux-modules-extra on
+      # older runner kernels and in linux-modules on newer ones
+      run: |
+        extra=
+        modinfo videodev > /dev/null 2>&1 || extra=linux-modules-extra-$(uname -r)
+        sudo apt-get update
+        sudo apt-get install -y libv4l-dev libsdl2-dev ffmpeg xvfb imagemagick \
+          v4l-utils linux-headers-$(uname -r) $extra
+    - name: load the v4l2loopback camera
+      # Ubuntu's v4l2loopback package trails the runner kernel, so build it
+      run: |
+        sudo modprobe videodev
+        git clone --depth 1 --branch v0.15.4 \
+          https://github.com/umlaeute/v4l2loopback.git /tmp/v4l2loopback
+        make -C /tmp/v4l2loopback > /tmp/v4l2loopback.log 2>&1 ||
+          { cat /tmp/v4l2loopback.log; exit 1; }
+        sudo insmod /tmp/v4l2loopback/v4l2loopback.ko devices=1 video_nr=0 \
+          card_label=pjmedia-pattern exclusive_caps=1
+        sudo chmod 666 /dev/video0
+        ls -l /dev/video0
+        uname -r
+        modinfo /tmp/v4l2loopback/v4l2loopback.ko | grep -E '^(version|vermagic)'
+    - name: stream the test pattern into the camera
+      run: |
+        mkdir -p artifacts
+        python3 tests/videodev/vid_pattern.py generate pattern.yuv 30
+        produce() {
+          $1 ffmpeg -hide_banner -loglevel error -re -stream_loop -1 \
+            -f rawvideo -pix_fmt yuyv422 -video_size 640x480 -framerate 30 \
+            -i pattern.yuv -f v4l2 -pix_fmt yuyv422 /dev/video0 \
+            > artifacts/ffmpeg.log 2>&1 &
+          sleep 3
+          $1 kill -0 $! 2> /dev/null
+        }
+        # On some runners only root can open the camera, whatever its mode
+        if produce; then
+          vid_sudo=
+        else
+          cat artifacts/ffmpeg.log
+          echo "ffmpeg cannot open the camera as $(id -un), so the camera is used as root"
+          produce sudo || { cat artifacts/ffmpeg.log; exit 1; }
+          vid_sudo=sudo
+          echo "VID_SUDO=$vid_sudo" >> $GITHUB_ENV
+        fi
+        $vid_sudo v4l2-ctl -d /dev/video0 --all
+    - name: config site
+      run: |
+        cd pjlib/include/pj && cp config_site_test.h config_site.h
+        echo "#define PJMEDIA_HAS_VIDEO 1" >> config_site.h
+        echo '#define PJMEDIA_TEST_VID_PATTERN_DEV "pjmedia-pattern"' >> config_site.h
+    - name: configure
+      run: CFLAGS="-g -fsanitize=address" CXXFLAGS="-g -fsanitize=address" LDFLAGS="-rdynamic -fsanitize=address" ./configure
+    - name: check that V4L2 and SDL are enabled
+      run: |
+        grep -E '^V4L2_CFLAGS = .*PJMEDIA_VIDEO_DEV_HAS_V4L2=1' build.mak
+        grep -E '^SDL_CFLAGS = .*PJMEDIA_VIDEO_DEV_HAS_SDL=1' build.mak
+    - name: make
+      run: $MAKE_FAST
+    - name: start the X server
+      run: |
+        Xvfb :99 -screen 0 1280x1024x24 -ac > artifacts/xvfb.log 2>&1 &
+        for i in $(seq 10); do
+          import -display :99 -window root /tmp/x.png 2> /dev/null && break
+          sleep 1
+        done
+        import -display :99 -window root /tmp/x.png
+        echo "DISPLAY=:99" >> $GITHUB_ENV
+    - name: vid_dev_test and vid_port_test
+      id: test
+      # Take a screenshot every second for the SDL check below. Pass the
+      # environment with env, as sudo-rs on newer runners ignores sudo -E.
+      run: |
+        mkdir -p artifacts/screenshots
+        (n=0; while :; do
+           import -display :99 -window root \
+             artifacts/screenshots/$(printf %03d $n).png 2> /dev/null
+           n=$((n+1)); sleep 1
+         done) &
+        shots=$!
+        export LSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/tests/sanitizers/lsan.supp"
+        status=0
+        cd pjmedia/build
+        $VID_SUDO env LSAN_OPTIONS="$LSAN_OPTIONS" DISPLAY=$DISPLAY timeout 900 \
+          ../bin/pjmedia-test-`make -s -C ../.. infotarget` --ci-mode --log-no-cache \
+          vid_dev_test vid_port_test || status=$?
+        kill $shots
+        exit $status
+    - name: check that SDL drew the camera pattern
+      # Whenever the test ran, so that missing screenshots fail the job
+      if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+      run: |
+        python3 tests/videodev/vid_pattern.py check artifacts/screenshots \
+          artifacts/camera
+    - name: upload the screenshots that show the camera pattern
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ github.job }}-camera-screenshots-${{ github.run_id }}
+        path: artifacts/camera
+        if-no-files-found: ignore
+    - name: upload artifacts on failure
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ github.run_id }}
+        path: artifacts
+
   ioq-epoll-cb-with-lock-conf-thread:
     needs: [detect-changes]
     if: github.event_name != 'pull_request' || needs.detect-changes.outputs.any_src == 'true'
@@ -798,8 +935,10 @@ jobs:
       run: $MAKE_FAST
     - name: pjlib-test
       run: cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS udp_ioqueue_test tcp_ioqueue_test ioqueue_stress_test udp_ioqueue_unreg_test ioqueue_perf_test0 ioqueue_perf_test1 activesock_test ssl_sock_test iocp_unregister_test
+    - name: pjlib-util-test
+      run: cd pjlib-util/build && ../bin/pjlib-util-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS resolver_test
     - name: pjsip-test
-      run: cd pjsip/build && ../bin/pjsip-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS resolve_test inv_offer_answer_test transport_udp_test transport_tcp_test regc_test tsx_destroy_test
+      run: cd pjsip/build && ../bin/pjsip-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS resolve_test inv_offer_answer_test transport_udp_test transport_udp_restart_test transport_tcp_test regc_test tsx_destroy_test
     - name: set up Python 3.10 for pjsua test
       uses: actions/setup-python@v6
       with:
@@ -839,6 +978,16 @@ jobs:
               #define PJ_RACE_ME(x) pj_thread_sleep(pj_rand() % (x))
             configure_args: ""
             install_deps: ""
+          - name: select+ossl-single-event
+            config_site: |
+              #define PJ_TODO(x)
+              #define PJ_IOQUEUE_FAST_TRACK 0
+              #define PJ_IOQUEUE_IMP PJ_IOQUEUE_IMP_SELECT
+              #define PJ_IOQUEUE_MAX_EVENTS_IN_SINGLE_POLL 1
+              #define PJ_RACE_ME(x) pj_thread_sleep(pj_rand() % (x))
+            configure_args: ""
+            install_deps: ""
+            test_targets: udp_ioqueue_test tcp_ioqueue_test
           - name: epoll+gtls
             config_site: |
               #define PJ_TODO(x)
@@ -868,7 +1017,7 @@ jobs:
     - name: pjlib ioqueue, activesock, ssl_sock test
       run: |
         export LSAN_OPTIONS="suppressions=$GITHUB_WORKSPACE/tests/sanitizers/lsan.supp"
-        cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS udp_ioqueue_test tcp_ioqueue_test udp_ioqueue_unreg_test activesock_test ssl_sock_test ssl_sock_stress_test
+        cd pjlib/build && ../bin/pjlib-test-`make -s -C ../.. infotarget` $CI_MODE $CI_ARGS ${{ matrix.test_targets || 'udp_ioqueue_test tcp_ioqueue_test udp_ioqueue_unreg_test activesock_test ssl_sock_test ssl_sock_stress_test' }}
     - name: upload artifacts on failure
       if: ${{ failure() }}
       uses: actions/upload-artifact@v6
@@ -1466,9 +1615,9 @@ jobs:
           done
         done
 
-  # Short pjsua-stress runs under ASan/TSan on every PR / push to master.
-  # The full weekly run (larger fleet, longer duration) lives in
-  # .github/workflows/stress-test.yml.
+  # Short pjsua-stress runs under ASan/TSan on every PR and on every push to
+  # master or a release branch. The full weekly run (larger fleet, longer
+  # duration) lives in .github/workflows/stress-test.yml.
   stress-asan:
     needs: [detect-changes]
     if: github.event_name != 'pull_request' || needs.detect-changes.outputs.any_src == 'true'

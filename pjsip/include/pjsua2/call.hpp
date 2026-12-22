@@ -1812,11 +1812,12 @@ public:
      * while answer() only works with incoming calls on EARLY
      * state.
      *
-     * If the call can't be locked in time because the media of the call,
+     * If the call can't be locked because the media of the call,
      * or of another call during an IP change, is being created and waits
-     * for the STUN server, this function returns and onCallState()
-     * reports DISCONNECTED once the call can be hung up, from another
-     * thread. A wait of the call itself ends for the hangup, apart from a
+     * for the STUN server, the hangup is queued as soon as the wait is
+     * detected. This function returns once queued and onCallState()
+     * reports DISCONNECTED once the call can be hung up during event
+     * processing. A wait of the call itself ends for the hangup, apart from a
      * running STUN query (up to two seconds) and the wait of an incoming
      * call not answered yet; another call's wait goes on, up to the STUN
      * timeout.
@@ -2339,6 +2340,16 @@ public:
     /**
      * Notify application about incoming INVITE with Replaces header.
      * Application may reject the request by setting non-2xx code.
+     *
+     * The library does not check whether the sender is authorized to
+     * replace the call (RFC 3891 Section 3), as a user agent normally
+     * does not authenticate incoming requests (that is usually done by
+     * the SIP server). Application that needs this check should implement
+     * it in this callback, e.g. based on the P-Asserted-Identity (RFC 3325)
+     * of a request received from a trusted SIP server, and reject the
+     * request when the check fails. By default, the replacement is
+     * accepted without this check. A request to replace a call that is
+     * being hung up is declined with 603 without calling this callback.
      *
      * In this callback, application should create a new Call instance and
      * return the Call object via prm.newCall. In creating the new Call

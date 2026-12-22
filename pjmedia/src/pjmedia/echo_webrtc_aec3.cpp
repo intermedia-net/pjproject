@@ -42,6 +42,7 @@
 
 using namespace webrtc;
 
+#include "denormal.h"
 #include "echo_internal.h"
 
 #define THIS_FILE               "echo_webrtc_aec3.cpp"
@@ -103,6 +104,23 @@ public:
 
         PJ_LOG(5,("webrtc-aec3", "%s", s.c_str()));
     }
+};
+
+/* Once the far end goes silent, the AEC3 state decays into denormal
+ * floats, which are many times slower to process. WebRTC APM disables
+ * them around its processing, but this snapshot predates that, so do it
+ * here for the duration of one call, regardless of
+ * PJMEDIA_DISABLE_DENORMALS: the echo canceller may also be used from
+ * threads that pjmedia does not cover.
+ */
+class DenormalDisabler
+{
+public:
+    DenormalDisabler()  { pjmedia_denormal_disable(&state_); }
+    ~DenormalDisabler() { pjmedia_denormal_restore(&state_); }
+
+private:
+    pjmedia_denormal_state state_;
 };
 
 /*
@@ -254,6 +272,8 @@ PJ_DEF(pj_status_t) webrtc_aec3_cancel_echo(void *state,
 
     /* Sanity checks */
     PJ_ASSERT_RETURN(echo && rec_frm && play_frm, PJ_EINVAL);
+
+    DenormalDisabler denormal_disabler;
 
     for (i = 0; i < echo->samples_per_frame;
          i += (echo->frame_length * echo->channel_count))

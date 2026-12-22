@@ -126,6 +126,7 @@ typedef struct timer_data
 {
     pj_ice_sess             *ice;
     pj_ice_sess_checklist   *clist;
+    pj_time_val              nomination_deadline;
 } timer_data;
 
 
@@ -145,6 +146,7 @@ static void destroy_ice(pj_ice_sess *ice,
 static pj_status_t start_periodic_check(pj_timer_heap_t *th, 
                                         pj_timer_entry *te);
 static void start_nominated_check(pj_ice_sess *ice);
+static void on_nomination_timeout(pj_ice_sess *ice);
 static void periodic_timer(pj_timer_heap_t *th, 
                           pj_timer_entry *te);
 static void handle_incoming_check(pj_ice_sess *ice,
@@ -1137,9 +1139,19 @@ static void remove_check(pj_ice_sess *ice, pj_ice_sess_checklist *clist,
                      clist, &clist->checks[check_idx]),
           reason));
 
+    if (clist->checks[check_idx].tdata) {
+        pj_ice_sess_comp *comp;
+
+        comp = find_comp(ice, clist->checks[check_idx].lcand->comp_id);
+        pj_stun_session_cancel_req(comp->stun_sess,
+                                   clist->checks[check_idx].tdata,
+                                   PJ_FALSE, 0);
+    }
+
     pj_array_erase(clist->checks, sizeof(clist->checks[0]),
                    clist->count, check_idx);
     --clist->count;
+    pj_bzero(&clist->checks[clist->count], sizeof(clist->checks[0]));
 }
 
 /* Prune checklist, this must have been done after the checklist
@@ -1330,7 +1342,7 @@ static void on_timer(pj_timer_heap_t *th, pj_timer_entry *te)
         }
         break;
     case TIMER_START_NOMINATED_CHECK:
-        start_nominated_check(ice);
+        on_nomination_timeout(ice);
         break;
     case TIMER_KEEP_ALIVE:
         ice_keep_alive(ice, PJ_TRUE);
@@ -1527,6 +1539,110 @@ static pj_bool_t wait_valid_pair_or_fail(pj_ice_sess *ice)
     return PJ_TRUE;
 }
 
+/* Called by the controlling agent once each component has a valid pair. */
+static unsigned get_nomination_delay(const pj_ice_sess *ice)
+{
+    const unsigned delay = ice->opt.nominated_check_delay;
+    const unsigned cap = PJ_ICE_DIRECT_NOMINATION_DELAY;
+    const pj_ice_sess_check *best;
+    unsigned i;
+
+    if (!cap || delay <= cap || ice->comp_cnt != 1 || ice->opt.aggressive ||
+        ice->opt.trickle != PJ_ICE_SESS_TRICKLE_DISABLED)
+    {
+        return delay;
+    }
+
+    /* The base of a remote peer-reflexive candidate is unknown. */
+    best = ice->comp[0].valid_check;
+    if (best->lcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
+        best->rcand->type == PJ_ICE_CAND_TYPE_RELAYED ||
+        best->rcand->type == PJ_ICE_CAND_TYPE_PRFLX)
+    {
+        return delay;
+    }
+
+    /* A local PRFLX inherits the base and transport of its check. */
+    if (best->lcand->type == PJ_ICE_CAND_TYPE_PRFLX) {
+        const pj_ice_sess_cand *local = best->lcand;
+
+        for (i=0; i<ice->lcand_cnt; ++i) {
+            const pj_ice_sess_cand *c = &ice->lcand[i];
+
+            if (c->type == PJ_ICE_CAND_TYPE_RELAYED &&
+                c->comp_id == local->comp_id &&
+                c->transport_id == local->transport_id &&
+                pj_sockaddr_cmp(&c->base_addr, &local->base_addr) == 0)
+            {
+                return delay;
+            }
+        }
+    }
+
+    for (i=0; i<ice->clist.count; ++i) {
+        const pj_ice_sess_check *c = &ice->clist.checks[i];
+
+        if (c->state < PJ_ICE_SESS_CHECK_STATE_SUCCEEDED &&
+            CMP_CHECK_PRIO(c, best) > 0)
+        {
+            return delay;
+        }
+    }
+    return cap;
+}
+
+/* Return PJ_TRUE if scheduling failed and ICE has completed. */
+static pj_bool_t schedule_nomination(pj_ice_sess *ice,
+                                     const pj_time_val *delay)
+{
+    pj_status_t status;
+
+    status = pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
+                                              &ice->timer, delay,
+                                              TIMER_START_NOMINATED_CHECK,
+                                              ice->grp_lock);
+    if (status != PJ_SUCCESS) {
+        on_ice_complete(ice, status);
+        return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
+static void on_nomination_timeout(pj_ice_sess *ice)
+{
+    timer_data *td = (timer_data*)ice->clist.timer.user_data;
+    pj_time_val remaining = td->nomination_deadline;
+
+    td->nomination_deadline.sec = td->nomination_deadline.msec = 0;
+    if (ice->is_complete || ice->is_nominating)
+        return;
+    if (ice->role != PJ_ICE_SESS_ROLE_CONTROLLING) {
+        check_ice_complete(ice);
+        return;
+    }
+
+    /* A triggered check may have changed the best pair during the cap.
+     * Wait only until the original deadline, even if polling was late.
+     */
+    if ((remaining.sec || remaining.msec) &&
+        get_nomination_delay(ice) == ice->opt.nominated_check_delay)
+    {
+        pj_time_val now;
+        pj_status_t status = pj_gettickcount(&now);
+
+        if (status != PJ_SUCCESS) {
+            on_ice_complete(ice, status);
+            return;
+        }
+        if (PJ_TIME_VAL_GT(remaining, now)) {
+            PJ_TIME_VAL_SUB(remaining, now);
+            schedule_nomination(ice, &remaining);
+            return;
+        }
+    }
+    start_nominated_check(ice);
+}
+
 /* Check if ICE nego completed */
 static pj_bool_t check_ice_complete(pj_ice_sess *ice)
 {
@@ -1591,8 +1707,18 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
      * then mark ICE processing as failed.
      */
     if (!ice->is_trickling) {
+        pj_bool_t regular_nom = ice->is_nominating && !ice->opt.aggressive;
+
         for (i=0; i<ice->clist.count; ++i) {
             pj_ice_sess_check *c = &ice->clist.checks[i];
+
+            /* In regular nomination, only nominated pairs are scheduled */
+            if (regular_nom && c->state < PJ_ICE_SESS_CHECK_STATE_IN_PROGRESS
+                && !(c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
+                     c->nominating))
+            {
+                continue;
+            }
             if (c->state < PJ_ICE_SESS_CHECK_STATE_SUCCEEDED) {
                 break;
             }
@@ -1715,6 +1841,7 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
         ice->timer.id == TIMER_NONE) 
     {
         pj_time_val delay;
+        unsigned delay_ms;
 
         for (i=0; i<ice->comp_cnt; ++i) {
             if (ice->comp[i].valid_check == NULL)
@@ -1728,25 +1855,27 @@ static pj_bool_t check_ice_complete(pj_ice_sess *ice)
             return PJ_FALSE;
         }
 
-        LOG4((ice->obj_name, 
-              "Scheduling nominated check in %d ms",
-              ice->opt.nominated_check_delay));
-
         pj_timer_heap_cancel_if_active(ice->stun_cfg.timer_heap, &ice->timer,
                                        TIMER_NONE);
 
-        /* All components have valid pair. Let connectivity checks run for
-         * a little bit more time, then start our nominated check.
-         */
-        delay.sec = 0;
-        delay.msec = ice->opt.nominated_check_delay;
-        pj_time_val_normalize(&delay);
+        delay_ms = get_nomination_delay(ice);
+        if (delay_ms < ice->opt.nominated_check_delay) {
+            timer_data *td = (timer_data*)ice->clist.timer.user_data;
+            pj_status_t status = pj_gettickcount(&td->nomination_deadline);
 
-        pj_timer_heap_schedule_w_grp_lock(ice->stun_cfg.timer_heap,
-                                          &ice->timer, &delay,
-                                          TIMER_START_NOMINATED_CHECK,
-                                          ice->grp_lock);
-        return PJ_FALSE;
+            if (status != PJ_SUCCESS) {
+                on_ice_complete(ice, status);
+                return PJ_TRUE;
+            }
+            td->nomination_deadline.sec += ice->opt.nominated_check_delay/1000;
+            td->nomination_deadline.msec += ice->opt.nominated_check_delay%1000;
+            pj_time_val_normalize(&td->nomination_deadline);
+        }
+        LOG4((ice->obj_name, "Scheduling nominated check in %u ms",
+              delay_ms));
+        delay.sec = delay_ms / 1000;
+        delay.msec = delay_ms % 1000;
+        return schedule_nomination(ice, &delay);
     }
 
     /* We still have checks to perform */
@@ -2060,6 +2189,8 @@ static pj_status_t add_rcand_and_update_checklist(
             chk->rcand = rcand;
             chk->prio = CALC_CHECK_PRIO(ice, lcand, rcand);
             chk->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
+            chk->tdata = NULL;
+            chk->nominating = PJ_FALSE;
             chk->foundation_idx = get_check_foundation_idx(ice, lcand, rcand,
                                                            PJ_TRUE);
 
@@ -2383,6 +2514,13 @@ static pj_status_t perform_check(pj_ice_sess *ice,
          dump_check(ice->tmp.txt, sizeof(ice->tmp.txt), clist, check)));
     pj_log_push_indent();
 
+    if (check->tdata) {
+        pj_stun_session_cancel_req(comp->stun_sess, check->tdata,
+                                   PJ_FALSE, 0);
+        check->tdata = NULL;
+    }
+    check->nominating = PJ_FALSE;
+
     /* Create request */
     status = pj_stun_session_create_req(comp->stun_sess, 
                                         PJ_STUN_BINDING_REQUEST, PJ_STUN_MAGIC,
@@ -2501,22 +2639,17 @@ static pj_status_t start_periodic_check(pj_timer_heap_t *th,
      *   if no pair is in Waiting.
      */
     if (ice->is_nominating && !ice->opt.aggressive) {
-        /* ICE is nominating in regular nomination, find any first valid pair,
-         * the pair should already be in Waiting state.
+        /* ICE is nominating in regular nomination, find any pair selected
+         * by start_nominated_check(), it should be in Waiting state.
          */
-        for (i=0; i<ice->comp_cnt && !check; ++i) {
-            unsigned j;
-            const pj_ice_sess_check *vc = ice->comp[i].valid_check;
-            for (j=0; j<ice->clist.count; ++j) {
-                pj_ice_sess_check *c = &ice->clist.checks[j];
-                if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
-                    c->lcand->transport_id == vc->lcand->transport_id &&
-                    c->rcand == vc->rcand)
-                {
-                    check = c;
-                    check_idx = j;
-                    break;
-                }
+        for (i=0; i<clist->count; ++i) {
+            pj_ice_sess_check *c = &clist->checks[i];
+            if (c->state == PJ_ICE_SESS_CHECK_STATE_WAITING &&
+                c->nominating)
+            {
+                check = c;
+                check_idx = i;
+                break;
             }
         }
 
@@ -2608,13 +2741,20 @@ static void start_nominated_check(pj_ice_sess *ice)
         pj_assert(ice->comp[i].nominated_check == NULL);
         pj_assert(vc->err_code == PJ_SUCCESS);
 
+        /* Find the pair that produced the valid check. Host candidates
+         * may share a transport, so match the base address too.
+         */
         for (j=0; j<ice->clist.count; ++j) {
             pj_ice_sess_check *c = &ice->clist.checks[j];
-            if (c->lcand->transport_id == vc->lcand->transport_id &&
-                c->rcand == vc->rcand)
+            if (c->state == PJ_ICE_SESS_CHECK_STATE_SUCCEEDED &&
+                c->rcand == vc->rcand &&
+                c->lcand->transport_id == vc->lcand->transport_id &&
+                pj_sockaddr_cmp(&c->lcand->base_addr,
+                                &vc->lcand->base_addr) == 0)
             {
                 pj_assert(c->err_code == PJ_SUCCESS);
                 c->state = PJ_ICE_SESS_CHECK_STATE_FROZEN;
+                c->nominating = PJ_TRUE;
                 check_set_state(ice, c, PJ_ICE_SESS_CHECK_STATE_WAITING, 
                                 PJ_SUCCESS);
                 break;
@@ -2839,7 +2979,6 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
     ice = msg_data->data.req.ice;
     clist = msg_data->data.req.clist;
     ckid = msg_data->data.req.ckid;
-    check = &clist->checks[ckid];
 
     pj_grp_lock_acquire(ice->grp_lock);
 
@@ -2849,6 +2988,24 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         return;
     }
 
+    /* Verify check (check ID may change as the list is re-sorted) */
+    if (ckid >= clist->count || tdata != clist->checks[ckid].tdata) {
+        for (i = 0; i < clist->count; ++i) {
+            if (clist->checks[i].tdata == tdata)
+                break;
+        }
+        if (i == clist->count) {
+            /* The check has been pruned or its request replaced */
+            pj_grp_lock_release(ice->grp_lock);
+            return;
+        }
+        ckid = i;
+    }
+    check = &clist->checks[ckid];
+
+    /* Mark STUN transaction as complete */
+    check->tdata = NULL;
+
     /* Check if ICE has been completed */
     if (ice->is_complete) {
         PJ_LOG(5, (ice->obj_name,
@@ -2857,31 +3014,6 @@ static void on_stun_request_complete(pj_stun_session *stun_sess,
         pj_grp_lock_release(ice->grp_lock);
         return;
     }
-
-    /* Verify check (check ID may change as trickle ICE re-sort the list */
-    if (tdata != check->tdata) {
-        /* Okay, it was re-sorted, lookup using lcand & rcand */
-        for (i = 0; i < clist->count; ++i) {
-            if (clist->checks[i].lcand == msg_data->data.req.lcand &&
-                clist->checks[i].rcand == msg_data->data.req.rcand)
-            {
-                check = &clist->checks[i];
-                ckid = i;
-                break;
-            }
-        }
-        if (i == clist->count) {
-            /* The check may have been pruned (due to low prio) */
-            check->tdata = NULL;
-            pj_grp_lock_release(ice->grp_lock);
-            return;
-        }
-    }
-
-    /* Mark STUN transaction as complete */
-    // Find 'corner case ...'.
-    //pj_assert(tdata == check->tdata);
-    check->tdata = NULL;
 
     /* Init lcand to NULL. lcand will be found from the mapped address
      * found in the response.
@@ -3664,6 +3796,8 @@ static void handle_incoming_check(pj_ice_sess *ice,
         c->state = PJ_ICE_SESS_CHECK_STATE_WAITING;
         c->nominated = rcheck->use_candidate;
         c->err_code = PJ_SUCCESS;
+        c->tdata = NULL;
+        c->nominating = PJ_FALSE;
         ++ice->clist.count;
 
         LOG4((ice->obj_name, "New triggered check added: %d", check_id));

@@ -837,14 +837,12 @@ PJ_DEF(pjsip_msg *) pjsip_parse_rdata( char *buf, pj_size_t size,
 PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size, 
                                   pj_bool_t is_datagram, pj_size_t *msg_size)
 {
-#if PJ_HAS_TCP
     const char *volatile hdr_end;
     const char *volatile body_start;
     const char *pos;
     const char *volatile line;
     int content_length = -1;
     pj_str_t cur_msg;
-    pj_status_t status = PJSIP_EMISSINGHDR;
     const pj_str_t end_hdr = { "\n\r\n", 3};
 
     *msg_size = size;
@@ -879,6 +877,8 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
         {
             /* Try to parse the header. */
             pj_scanner scanner;
+            volatile pj_bool_t is_clen = PJ_FALSE;
+            int clen = -1;
             PJ_USE_EXCEPTION;
 
             /* The buffer passed to the scanner is not NULL terminated,
@@ -900,6 +900,7 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
                 if (pj_scan_get_char(&scanner) != ':') {
                     PJ_THROW(PJSIP_SYN_ERR_EXCEPTION);
                 }
+                is_clen = PJ_TRUE;
 
                 /* Get number */
                 pj_scan_get(&scanner, &pconst.pjsip_DIGIT_SPEC, &str_clen);
@@ -909,25 +910,29 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
 
                 /* Found a valid Content-Length header. */
                 strtoi_validate(&str_clen, PJSIP_MIN_CONTENT_LENGTH,
-                                PJSIP_MAX_CONTENT_LENGTH, &content_length);
+                                PJSIP_MAX_CONTENT_LENGTH, &clen);
             }
             PJ_CATCH_ANY {
-                int eid = PJ_GET_EXCEPTION();
-                if (eid == PJSIP_SYN_ERR_EXCEPTION) {
-                    status = PJSIP_EMISSINGHDR;
-                } else if (eid == PJSIP_EINVAL_ERR_EXCEPTION) {
-                    status = PJSIP_EINVALIDHDR;
-                }
-                content_length = -1;
+                clen = -1;
             }
             PJ_END
 
             pj_scan_fini(&scanner);
-        }
 
-        /* Found valid Content-Length? */
-        if (content_length != -1)
-            break;
+            if (is_clen) {
+                /* With conflicting values, another element may have used a
+                 * different one, see RFC 4475 section 3.3.9.
+                 */
+                if (clen == -1 ||
+                    (content_length != -1 && clen != content_length))
+                {
+                    PJ_LOG(2, (THIS_FILE, "Invalid or conflicting "
+                                          "Content-Length!"));
+                    return PJSIP_EINVALIDHDR;
+                }
+                content_length = clen;
+            }
+        }
 
         /* Go to next line. */
         cur_msg.slen -= (line - cur_msg.ptr);
@@ -939,18 +944,12 @@ PJ_DEF(pj_status_t) pjsip_find_msg( const char *buf, pj_size_t size,
     if (content_length == -1) {
         /* As per RFC3261 7.4.2, 7.5, 20.14, Content-Length is mandatory over TCP. */
         PJ_LOG(2, (THIS_FILE, "Field Content-Length not found!"));
-        return status;
+        return PJSIP_EMISSINGHDR;
     }
 
     /* Enough packet received? */
     *msg_size = (body_start - buf) + content_length;
     return (*msg_size) <= size ? PJ_SUCCESS : PJSIP_EPARTIALMSG;
-#else
-    PJ_UNUSED_ARG(buf);
-    PJ_UNUSED_ARG(is_datagram);
-    *msg_size = size;
-    return PJ_SUCCESS;
-#endif
 }
 
 /* Public function to parse URI */
@@ -1806,18 +1805,14 @@ static void parse_generic_array_hdr( pjsip_generic_array_hdr *hdr,
         goto end;
     }
 
-    if (hdr->count >= PJ_ARRAY_SIZE(hdr->values)) {
-        /* Too many elements */
-        on_syntax_error(scanner);
-        return;
-    }
-
     /* Parse array elements, skipping any empty elements (for buggy clients).
      * Scanner is configured with PJ_SCAN_AUTOSKIP_WS_HEADER, so whitespace
-     * is automatically skipped after getting comma or element.
+     * is automatically skipped after getting comma or element. Elements
+     * past the array are scanned and dropped, as sip_msg.h says, except in
+     * Require: a tag the UAS never sees cannot get its 420, so that header
+     * fails instead.
      */
-    while (hdr->count < PJ_ARRAY_SIZE(hdr->values))
-    {
+    for (;;) {
         /* Skip any leading/consecutive commas */
         while (*scanner->curptr == ',') {
             pj_scan_get_char(scanner);
@@ -1832,8 +1827,11 @@ static void parse_generic_array_hdr( pjsip_generic_array_hdr *hdr,
         
         /* Get element */
         pj_scan_get( scanner, &pconst.pjsip_NOT_COMMA_OR_NEWLINE, &elem);
-        if (elem.slen > 0) {
+        if (elem.slen > 0 && hdr->count < PJ_ARRAY_SIZE(hdr->values)) {
             hdr->values[hdr->count++] = elem;
+        } else if (elem.slen > 0 && hdr->type == PJSIP_H_REQUIRE) {
+            on_syntax_error(scanner);
+            return;
         }
         
         /* If not followed by comma, we're done */

@@ -694,6 +694,10 @@ static pj_status_t create_rtp_rtcp_sock(pjsua_call_media *call_med,
     /* Loop retry to bind RTP and RTCP sockets. */
     for (i=0; i<RTP_RETRY; ++i, acc->next_rtp_port += 2) {
 
+        /* Let the OS pick another port, the next ones may be reserved */
+        if (cfg->port == 0)
+            acc->next_rtp_port = 0;
+
         if (cfg->port > 0 && cfg->port_range > 0 &&
             (acc->next_rtp_port > cfg->port + cfg->port_range ||
              acc->next_rtp_port < cfg->port))
@@ -2098,6 +2102,80 @@ void call_med_event_cb(void *user_data)
     pj_mutex_unlock(pjsua_var.timer_mutex);
 }
 
+/* Get a free event list entry. */
+static pjsua_event_list *alloc_event_list(void)
+{
+    pjsua_event_list *eve;
+
+    pj_mutex_lock(pjsua_var.timer_mutex);
+
+    if (pj_list_empty(&pjsua_var.event_list)) {
+        eve = PJ_POOL_ALLOC_T(pjsua_var.timer_pool, pjsua_event_list);
+    } else {
+        eve = pjsua_var.event_list.next;
+        pj_list_erase(eve);
+    }
+
+    pj_mutex_unlock(pjsua_var.timer_mutex);
+
+    return eve;
+}
+
+/* Send video keyframe request via SIP INFO. This is called using timer,
+ * as sending needs the call lock, while the thread holding it may be
+ * waiting for the media event callback to return, e.g: to unsubscribe.
+ * The request is sent via the dialog locked by acquire_call(), so that
+ * PJSUA_LOCK is not needed while holding the dialog lock.
+ */
+static void call_req_keyframe_cb(void *user_data)
+{
+    pjsua_event_list *eve = (pjsua_event_list *)user_data;
+    pjsua_call *call;
+    pjsip_dialog *dlg = NULL;
+    pj_status_t status;
+
+    status = acquire_call("call_req_keyframe_cb()", eve->call_id,
+                          &call, &dlg);
+
+    /* Skip if the call is ending or has ended, maybe with its slot reused */
+    if (status == PJ_SUCCESS && !call->hanging_up &&
+        PJ_TIME_VAL_EQ(call->start_time, eve->call_start))
+    {
+        pjsua_msg_data msg_data;
+        pj_str_t SIP_INFO = {"INFO", 4};
+        const char *BODY_TYPE = "application/media_control+xml";
+        const char *BODY =
+            "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+            "<media_control><vc_primitive><to_encoder>"
+            "<picture_fast_update/>"
+            "</to_encoder></vc_primitive></media_control>";
+        pjsip_method method;
+        pjsip_tx_data *tdata;
+
+        PJ_LOG(4,(THIS_FILE, "Sending video keyframe request via SIP INFO"));
+
+        pjsua_msg_data_init(&msg_data);
+        pj_cstr(&msg_data.content_type, BODY_TYPE);
+        pj_cstr(&msg_data.msg_body, BODY);
+        pjsip_method_init_np(&method, &SIP_INFO);
+        status = pjsip_dlg_create_request(dlg, &method, -1, &tdata);
+        if (status == PJ_SUCCESS) {
+            pjsua_process_msg_data(tdata, &msg_data);
+            status = pjsip_dlg_send_request(dlg, tdata, -1, NULL);
+        }
+        if (status != PJ_SUCCESS) {
+            PJ_PERROR(3,(THIS_FILE, status,
+                         "Failed requesting keyframe via SIP INFO"));
+        }
+    }
+    if (dlg)
+        pjsip_dlg_dec_lock(dlg);
+
+    pj_mutex_lock(pjsua_var.timer_mutex);
+    pj_list_push_back(&pjsua_var.event_list, eve);
+    pj_mutex_unlock(pjsua_var.timer_mutex);
+}
+
 /* Callback to receive media events of a call */
 pj_status_t call_media_on_event(pjmedia_event *event,
                                 void *user_data)
@@ -2123,28 +2201,20 @@ pj_status_t call_media_on_event(pjmedia_event *event,
                 if (pj_elapsed_msec(&call_med->last_req_keyframe, &now) >=
                     PJSUA_VID_REQ_KEYFRAME_INTERVAL)
                 {
-                    pjsua_msg_data msg_data;
-                    const pj_str_t SIP_INFO = {"INFO", 4};
-                    const char *BODY_TYPE = "application/media_control+xml";
-                    const char *BODY =
-                        "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
-                        "<media_control><vc_primitive><to_encoder>"
-                        "<picture_fast_update/>"
-                        "</to_encoder></vc_primitive></media_control>";
+                    pjsua_event_list *eve = alloc_event_list();
 
-                    PJ_LOG(4,(THIS_FILE, 
-                              "Sending video keyframe request via SIP INFO"));
-
-                    pjsua_msg_data_init(&msg_data);
-                    pj_cstr(&msg_data.content_type, BODY_TYPE);
-                    pj_cstr(&msg_data.msg_body, BODY);
-                    status = pjsua_call_send_request(call->index, &SIP_INFO, 
-                                                     &msg_data);
-                    if (status != PJ_SUCCESS) {
-                        PJ_PERROR(3,(THIS_FILE, status,
-                                  "Failed requesting keyframe via SIP INFO"));
-                    } else {
+                    eve->call_id = call->index;
+                    eve->med_idx = call_med->idx;
+                    eve->call_start = call->start_time;
+                    pj_memcpy(&eve->event, event, sizeof(pjmedia_event));
+                    status = pjsua_schedule_timer2(&call_req_keyframe_cb,
+                                                   eve, 0);
+                    if (status == PJ_SUCCESS) {
                         call_med->last_req_keyframe = now;
+                    } else {
+                        pj_mutex_lock(pjsua_var.timer_mutex);
+                        pj_list_push_back(&pjsua_var.event_list, eve);
+                        pj_mutex_unlock(pjsua_var.timer_mutex);
                     }
                 }
             }
@@ -2200,18 +2270,7 @@ pj_status_t call_media_on_event(pjmedia_event *event,
     }
 
     if (pjsua_var.ua_cfg.cb.on_call_media_event && !call->hanging_up) {
-        pjsua_event_list *eve = NULL;
- 
-        pj_mutex_lock(pjsua_var.timer_mutex);
-
-        if (pj_list_empty(&pjsua_var.event_list)) {
-            eve = PJ_POOL_ALLOC_T(pjsua_var.timer_pool, pjsua_event_list);
-        } else {
-            eve = pjsua_var.event_list.next;
-            pj_list_erase(eve);
-        }
-
-        pj_mutex_unlock(pjsua_var.timer_mutex);
+        pjsua_event_list *eve = alloc_event_list();
 
         eve->call_id = call->index;
         eve->med_idx = call_med->idx;
@@ -2262,6 +2321,19 @@ static void on_srtp_nego_complete(pjmedia_transport *tp,
     if (result != PJ_SUCCESS) {
         call_med->state = PJSUA_CALL_MEDIA_ERROR;
         call_med->dir = PJMEDIA_DIR_NONE;
+
+        /* The transport was created with the provisional media, which the
+         * call media has been copied from. An adapter of the application may
+         * wrap it, so match its member transport.
+         */
+        if (call_med->idx < call->med_cnt &&
+            call->media[call_med->idx].tp_orig ==
+                pjmedia_transport_srtp_get_member(tp))
+        {
+            call->media[call_med->idx].state = PJSUA_CALL_MEDIA_ERROR;
+            call->media[call_med->idx].dir = PJMEDIA_DIR_NONE;
+        }
+
         if (!call->hanging_up &&
             pjsua_var.ua_cfg.cb.on_call_media_state)
         {
@@ -2458,9 +2530,23 @@ pj_status_t pjsua_call_media_init(pjsua_call_media *call_med,
 {
     pj_status_t status = PJ_SUCCESS;
 
+#if defined(PJMEDIA_HAS_VIDEO) && (PJMEDIA_HAS_VIDEO != 0)
+    /* A media line re-offered as video keeps its transport, so set the
+     * default video devices here (a new transport does it below).
+     */
+    if (type == PJMEDIA_TYPE_VIDEO && call_med->type != PJMEDIA_TYPE_VIDEO &&
+        call_med->tp)
+    {
+        status = pjsua_vid_channel_init(call_med);
+        if (status != PJ_SUCCESS)
+            return status;
+    }
+#endif
+
     /*
      * Note: this function may be called when the media already exists
-     * (e.g. in reinvites, updates, etc.)
+     * (e.g. in reinvites, updates, etc.). The stream of a previous type,
+     * if any, is stopped later by the media update.
      */
     call_med->type = type;
 
@@ -2789,6 +2875,29 @@ pj_status_t pjsua_media_channel_init(pjsua_call_id call_id,
     pjsua_call_med_init_end(call);
 
     return status;
+}
+
+/* Save "a=mid" of a media line for trickle ICE, which only covers the
+ * media of the initial INVITE. The SDP may not outlive the transaction
+ * (e.g. a remote SDP is parsed in the receive buffer), so copy it to the
+ * dialog pool.
+ */
+static void save_rem_mid(pjsua_call_media *call_med,
+                         const pjmedia_sdp_media *m)
+{
+    pjsua_call *call = call_med->call;
+    pjsip_dialog *dlg = call->inv? call->inv->dlg : call->async_call.dlg;
+    const pjmedia_sdp_attr *a;
+
+    if (call_med->rem_mid.slen || !call->trickle_ice.enabled || !dlg ||
+        (call->inv && call->inv->state >= PJSIP_INV_STATE_CONFIRMED))
+    {
+        return;
+    }
+
+    a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
+    if (a)
+        pj_strdup(dlg->pool, &call_med->rem_mid, &a->value);
 }
 
 static pj_status_t media_channel_init(pjsua_call_id call_id,
@@ -3213,14 +3322,8 @@ static pj_status_t media_channel_init(pjsua_call_id call_id,
              * attribute, so remote SDP must be received first before remote
              * SDP in SIP INFO can be processed.
              */
-            if (rem_sdp && call_med->rem_mid.slen == 0) {
-                const pjmedia_sdp_media *m = rem_sdp->media[mi];
-                pjmedia_sdp_attr *a;
-
-                a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
-                if (a)
-                    call_med->rem_mid = a->value;
-            }
+            if (rem_sdp)
+                save_rem_mid(call_med, rem_sdp->media[mi]);
 
         } else {
             /* By convention, the media is disabled if transport is NULL 
@@ -3374,6 +3477,14 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
         pjmedia_transport_get_info(call->media_prov[mi].tp, &tpinfo);
         pj_sockaddr_cp(&origin, &tpinfo.sock_info.rtp_addr_name);
         break;
+    }
+
+    /* No media transport yet, e.g: the media of an incoming call without
+     * SDP offer is only initialized when the call is answered.
+     */
+    if (origin.addr.sa_family == 0) {
+        status = PJ_EINVALIDOP;
+        goto on_error;
     }
 
     /* Create the base (blank) SDP */
@@ -3654,13 +3765,7 @@ pj_status_t pjsua_media_channel_create_sdp(pjsua_call_id call_id,
          * so remote SDP must be received first before remote SDP in SIP INFO
          * can be processed.
          */
-        if (call_med->rem_mid.slen == 0) {
-            pjmedia_sdp_attr *a;
-
-            a = pjmedia_sdp_media_find_attr2(m, "mid", NULL);
-            if (a)
-                call_med->rem_mid = a->value;
-        }
+        save_rem_mid(call_med, m);
     }
 
     /* Add NAT info in the SDP */
@@ -3828,8 +3933,14 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
 
     pj_log_push_indent();
 
+    /* A re-offer may have changed the slot's media type (see
+     * pjsua_call_media_init()) while the stream of the previous type is
+     * still running, so stop any stream the slot has, whatever its type.
+     */
     call_med->prev_type = call_med->type;
-    if (call_med->type == PJMEDIA_TYPE_AUDIO) {
+    if (call_med->type == PJMEDIA_TYPE_AUDIO || call_med->strm.a.stream ||
+        call_med->strm.a.conf_slot != PJSUA_INVALID_ID)
+    {
         /* Pass the preserve-slot request via a transient flag rather than a
          * new argument, so the alternate audio backend (alt_pjsua_aud.c) keeps
          * the same pjsua_aud_stop_stream() signature. */
@@ -3838,11 +3949,11 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
     }
 
 #if PJMEDIA_HAS_VIDEO
-    else if (call_med->type == PJMEDIA_TYPE_VIDEO) {
+    if (call_med->type == PJMEDIA_TYPE_VIDEO || call_med->strm.v.stream) {
         pjsua_vid_stop_stream(call_med);
     }
 #endif
-    else if (call_med->type == PJMEDIA_TYPE_TEXT) {
+    if (call_med->type == PJMEDIA_TYPE_TEXT || call_med->strm.t.stream) {
         pjsua_txt_stop_stream(call_med);
     }
 
@@ -3871,21 +3982,15 @@ static void stop_media_stream(pjsua_call *call, unsigned med_idx,
         prov_med->prev_local_addr = call_med->prev_local_addr;
         prov_med->prev_rem_addr   = call_med->prev_rem_addr;
 
-        /* Stream */
-        if (call_med->type == PJMEDIA_TYPE_AUDIO) {
-            prov_med->strm.a.conf_slot = call_med->strm.a.conf_slot;
-            prov_med->strm.a.stream    = call_med->strm.a.stream;
-        }
+        /* Streams, of every type, as any of them may have been stopped */
+        prov_med->strm.a.conf_slot  = call_med->strm.a.conf_slot;
+        prov_med->strm.a.stream     = call_med->strm.a.stream;
 #if PJMEDIA_HAS_VIDEO
-        else if (call_med->type == PJMEDIA_TYPE_VIDEO) {
-            prov_med->strm.v.cap_win_id = call_med->strm.v.cap_win_id;
-            prov_med->strm.v.rdr_win_id = call_med->strm.v.rdr_win_id;
-            prov_med->strm.v.stream     = call_med->strm.v.stream;
-        }
+        prov_med->strm.v.cap_win_id = call_med->strm.v.cap_win_id;
+        prov_med->strm.v.rdr_win_id = call_med->strm.v.rdr_win_id;
+        prov_med->strm.v.stream     = call_med->strm.v.stream;
 #endif
-        else if (call_med->type == PJMEDIA_TYPE_TEXT) {
-            prov_med->strm.t.stream     = call_med->strm.t.stream;
-        }
+        prov_med->strm.t.stream     = call_med->strm.t.stream;
     }
 
     pj_log_pop_indent();
@@ -4342,9 +4447,16 @@ static pj_bool_t is_media_changed(const pjsua_call *call,
     if (med_idx >= call->med_cnt)
         return PJ_TRUE;
 
-    /* Compare media type */
-    if (call_med->type != new_si_->type)
+    /* Compare media type. The slot may already have the new type (see
+     * pjsua_call_media_init()), so also check for a stream of another type.
+     */
+    if (call_med->type != new_si_->type ||
+        (call_med->strm.a.stream && new_si_->type != PJMEDIA_TYPE_AUDIO) ||
+        (call_med->strm.v.stream && new_si_->type != PJMEDIA_TYPE_VIDEO) ||
+        (call_med->strm.t.stream && new_si_->type != PJMEDIA_TYPE_TEXT))
+    {
         return PJ_TRUE;
+    }
 
     /* Audio update checks */
     if (call_med->type == PJMEDIA_TYPE_AUDIO) {
@@ -4637,6 +4749,16 @@ static pj_status_t apply_med_update(pjsua_call_media *call_med,
     }
     else {
         status = PJMEDIA_EUNSUPMEDIATYPE;
+    }
+
+    /* A declined line needs no stream, e.g. one declined because the
+     * stream cannot use its remote address.
+     */
+    if (status != PJ_SUCCESS && local_sdp->media[mi]->desc.port == 0) {
+        stop_media_stream(call, mi, PJ_FALSE);
+        call_med->state = PJSUA_CALL_MEDIA_NONE;
+        call_med->dir = PJMEDIA_DIR_NONE;
+        return PJ_SUCCESS;
     }
 
     if (status != PJ_SUCCESS) {
