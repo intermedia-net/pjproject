@@ -2071,15 +2071,19 @@ static void on_rx_rtp( pjmedia_tp_cb_param *param)
         goto on_return;
     }
 
-    /* Put "good" packet to jitter buffer, or reset the jitter buffer
-     * when RTP session is restarted.
+    /* Put "good" packet to jitter buffer. When RTP session is restarted,
+     * reset the jitter buffer and the last RTP timestamp first, the packet
+     * starts the new sequence.
      */
     pj_mutex_lock( stream->jb_mutex );
     if (seq_st.status.flag.restart) {
         pjmedia_nack_buffer_reset(stream->nack_buffer);
-        status = pjmedia_jbuf_reset(stream->jb);
+        pjmedia_jbuf_reset(stream->jb);
+        stream->rtp_rx_last_ts = 0;
         PJ_LOG(4,(stream->port.info.name.ptr, "Jitter buffer reset"));
-    } else {
+    }
+
+    {
         /*
          * Packets may contain more than one frames, while the jitter
          * buffer can only take one frame per "put" operation. So we need
