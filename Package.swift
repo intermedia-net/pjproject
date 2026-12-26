@@ -17,8 +17,8 @@ let package = Package(
         // The actual XCFramework downloaded from Releases
         .binaryTarget(
             name: "PJSipIOSBinary",
-            url: "https://github.com/intermedia-net/pjproject/releases/download/2.14.1-30/pjsip-ios-2.14.1-30.zip",
-            checksum: "723004caca8bc4936667140eb36f7ca6eda10aa3b19fc59a6ffaedf63ddb1388"
+            url: "https://github.com/intermedia-net/pjproject/releases/download/2.14.1-31/pjsip-ios-2.14.1-31.zip",
+            checksum: "de161d01b7cf223667777387a2b4901d953d212cb312cc123dc50d337a474ac6"
         ),
 
         // Wrapper: lets you express linker settings (CocoaPods spec.framework equivalent)
