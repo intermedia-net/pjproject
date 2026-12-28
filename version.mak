@@ -2,7 +2,7 @@
 export PJ_VERSION_MAJOR  := 2
 export PJ_VERSION_MINOR  := 14
 export PJ_VERSION_REV    := 1
-export PJ_VERSION_SUFFIX := 30
+export PJ_VERSION_SUFFIX := 31
 
 export PJ_VERSION := $(PJ_VERSION_MAJOR).$(PJ_VERSION_MINOR)
 
