@@ -4,6 +4,8 @@
 #  for iPhoneOS and iPhoneSimulator
 
 VERSION="1.1.1"
+# Update together with VERSION: shasum -a 256 bcg729-${VERSION}.tar.gz
+ARCHIVE_SHA256="68599a850535d1b182932b3f86558ac8a76d4b899a548183b062956c5fdc916d"
 if test "x${MIN_IOS_VERSION}" = "x"; then
   MIN_IOS_VERSION="14.0"
   echo "$F: MIN_IOS_VERSION is not specified, using ${MIN_IOS_VERSION}"
@@ -43,13 +45,19 @@ case $CURRENTPATH in
 esac
 
 set -e
-if [ ! -e bcg729-${VERSION}.tar.gz ]; then
-    echo "Downloading bcg729-${VERSION}.tar.gz"
-    curl -O -L -s https://gitlab.linphone.org/BC/public/bcg729/-/archive/${VERSION}/bcg729-${VERSION}.tar.gz
-    
+
+ARCHIVE="bcg729-${VERSION}.tar.gz"
+if [ ! -e "${ARCHIVE}" ]; then
+    echo "Downloading ${ARCHIVE}"
+    curl --fail --location --silent --show-error \
+        --retry 5 --retry-all-errors --max-time 60 \
+        --output "${ARCHIVE}" \
+        "https://github.com/BelledonneCommunications/bcg729/archive/refs/tags/${VERSION}.tar.gz"
 else
-    echo "Using bcg729-${VERSION}.tar.gz"
+    echo "Using ${ARCHIVE}"
 fi
+# A broken archive is removed, so the next run downloads it again
+echo "${ARCHIVE_SHA256}  ${ARCHIVE}" | shasum -a 256 -c - || { rm -f "${ARCHIVE}"; exit 1; }
 
 ARCH=$1
 SDK=$2
@@ -118,7 +126,7 @@ then
     echo "Unpacking BCG729"
     rm -rf $SOURCE_DIR
     mkdir -p $SOURCE_DIR 
-    tar zxf bcg729-${VERSION}.tar.gz -C "${CURRENTPATH}/src"
+    tar zxf "${ARCHIVE}" -C "${CURRENTPATH}/src"
     cd $SOURCE_DIR
 
     echo "Building BCG729 ${VERSION} for $PLATFORM"
